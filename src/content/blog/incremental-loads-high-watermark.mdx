@@ -1,0 +1,292 @@
+---
+title: 'Your incremental load is losing rows: high-watermarks explained in 9 minutes'
+description: 'Why WHERE updated_at > watermark quietly drops rows, shown with real PostgreSQL transactions: late commits, ties, deletes, the fix and the interview answer.'
+pubDate: 2026-11-18T16:00:00Z
+draft: true
+tags:
+  - pipelines
+  - sql
+  - fundamentals
+  - interviews
+---
+
+import Flow from '../../components/viz/Flow.astro';
+import Matrix from '../../components/viz/Matrix.astro';
+import Callout from '../../components/viz/Callout.astro';
+import Compare from '../../components/viz/Compare.astro';
+import StateTrace from '../../components/viz/StateTrace.astro';
+import WatermarkReplay from '../../components/viz/WatermarkReplay.astro';
+
+Here's a data engineering interview question that comes up all the time:
+
+> An `orders` table in PostgreSQL has 500 million rows. Load only the new and changed rows into the warehouse every 10 minutes.
+
+Most answers start with one line:
+
+```sql
+SELECT * FROM orders WHERE updated_at > :last_watermark;
+```
+
+It's a good first answer. It's also the pattern most of us learn first: the incremental model example in the [dbt docs](https://docs.getdbt.com/docs/build/incremental-models) filters on `event_time >= (select max(event_time) from {{ this }})`.
+
+But this query can skip a row that is sitting right there in the source table, committed, with no error anywhere. While writing this post I made it do exactly that, with 2 real PostgreSQL sessions and 1 second of delay.
+
+In this post: what a high-watermark is, the 3 ways it leaks rows (each reproduced in PostgreSQL 16), a widget where you can replay the leak yourself, the fix, when to stop patching and use CDC, and how to say all of it in an interview.
+
+## What a high-watermark is
+
+Plain version: **a high-watermark is a bookmark.** After each run you write down the newest `updated_at` you loaded. Next run, you only ask for rows newer than the bookmark.
+
+That's it. It turns "scan 500 million rows" into "scan the few thousand that changed since 09:10", as long as `updated_at` is indexed.
+
+<Flow
+  title="One high-watermark run"
+  steps={[
+    { label: 'Read the watermark', note: 'stored after the last run, e.g. 09:06' },
+    { label: 'Query the source', note: 'WHERE updated_at > 09:06' },
+    { label: 'Write to the warehouse', note: 'INSERT or MERGE', tone: 'muted' },
+    { label: 'Move the watermark', note: 'to the max updated_at just read', tone: 'signal' },
+  ]}
+/>
+
+The whole idea rests on one assumption: **every row that shows up later will have an `updated_at` newer than the bookmark.** Each leak below is a way that assumption breaks.
+
+## The running example
+
+A small shop. Its app writes orders into PostgreSQL. Every row has an `updated_at` column with `DEFAULT now()`. An extract job runs at 09:10, 09:20 and 09:30.
+
+```sql
+CREATE TABLE orders (
+  order_id   int PRIMARY KEY,
+  status     text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+```
+
+Keep that `DEFAULT now()` in mind. It's where leak 1 starts.
+
+## Leak 1: the row that commits late
+
+Two facts about PostgreSQL, both from its docs.
+
+First, `now()` is not "now". It's [the start time of the current transaction](https://www.postgresql.org/docs/16/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT), and it stays the same for the whole transaction. I checked: inside one open transaction, `now()` returned the same value twice, 0.5 seconds apart.
+
+Second, other sessions can't see a row until its transaction commits. Your extract query is another session.
+
+Put those together. A transaction stamps a row at 09:04, then does other work and commits at 09:11. The 09:10 run can't see the row yet. By the time it's visible, the watermark has already moved past 09:04.
+
+Here's the real run I did, with timestamps from the database:
+
+<StateTrace
+  title="Leak 1, reproduced in PostgreSQL 16.15"
+  lanes={[
+    {
+      name: 'Strict watermark',
+      scope: 'WHERE updated_at > watermark',
+      steps: [
+        { when: 'Writer A, 12:53:29.968', text: 'Opens a transaction, inserts order 1. <code>updated_at</code> is stamped now. No commit yet.' },
+        { when: 'Writer B, 1 second later', text: 'Inserts order 2 and commits. Stamped 12:53:30.970.' },
+        { when: 'Run 1', text: 'Sees only order 2. Watermark moves to 12:53:30.970.' },
+        { when: 'Writer A commits, 12:53:31.176', text: 'Order 1 is visible now, but it still says 12:53:29.968.', tone: 'caution' },
+        { when: 'Run 2', text: '<code>updated_at > 12:53:30.970</code> returns nothing.', tone: 'caution' },
+      ],
+      outcome: 'Source: 2 rows. Warehouse: 1 row. No error.',
+    },
+    {
+      name: 'With a 5 second lookback',
+      scope: 'WHERE updated_at > watermark - 5 s',
+      steps: [
+        { when: 'Writers A and B', text: 'Same sequence: order 1 stamped first, committed after run 1.' },
+        { when: 'Run 1', text: 'Sees only order 2. Watermark moves to its timestamp.' },
+        { when: 'Run 2', text: 'Reads back 5 seconds before the watermark. Gets order 1, and order 2 again.', tone: 'signal' },
+      ],
+      outcome: 'Source: 2 rows. Warehouse: 2 rows, because the write is a MERGE.',
+    },
+  ]}
+  caption="Measured in this session: PostgreSQL 16.15, Python 3.13 with psycopg 3.3.9, 3 separate connections. The script is described at the end."
+/>
+
+"Just use `clock_timestamp()`" doesn't save you. It stamps the row at the moment it's written instead of when the transaction starts, which shrinks the gap but doesn't remove it. I switched the default to `clock_timestamp()` and reran: order 1 was still lost. Any stamp taken before the commit has this problem, and the database can't stamp after the commit, because the stamp is part of what gets committed.
+
+So in practice, how late can a row be? As late as your longest write transaction: a batch job that updates rows for 5 minutes, a session left open in a notebook, an app that does an HTTP call in the middle of a transaction.
+
+## Replay it yourself
+
+This is the same mechanism, slowed down to minutes. Order 103 is stamped at 09:04 but commits at 09:11. Order 106 is stamped at 09:11 and commits at 09:22. Start with no lookback, then try 5 and 15 minutes.
+
+<WatermarkReplay caption="Scenario built for this post. Every outcome in the widget, for all 6 settings, was reproduced in PostgreSQL 16.15 with each row version written in its own open transaction (stamp set explicitly), committed in the scenario's commit order, and the extract run as real SQL with MERGE or INSERT." />
+
+With no lookback, 2 of 7 orders never arrive. With 5 minutes you catch 103 but still lose 106, whose transaction ran for 11 minutes. With 15 minutes everything arrives.
+
+That gives you the rule.
+
+<Callout label="The rule">
+A lookback is safe when it's at least as long as the longest gap between a row's stamp and its commit. A shorter lookback can get lucky, and in the random scenarios I tested it usually did, but luck is not a design.
+</Callout>
+
+Why does that work? A row that missed a run committed after that run. Its stamp is at most one "longest delay" before its commit, so it's later than that run's time minus the lookback. The watermark is never later than the run time, so the row lands inside the next run's window. This assumes `updated_at` comes from the database's clock, not from an app server with its own idea of the time.
+
+I also checked it by brute force on about 97,000 random scenarios. In the 62,570 where the lookback covered the longest delay, no row was lost. Of the 34,145 where it didn't, 83% lost nothing anyway, and the rest lost rows. That 83% is the trap: a too-short lookback passes most tests.
+
+## The price of a lookback
+
+A lookback isn't free. You re-read rows you already have, every run.
+
+<Compare
+  title="Rows read across the 3 runs in the replay"
+  rows={[
+    { label: 'No lookback', value: 6, display: '6 rows, 2 orders lost', tone: 'before' },
+    { label: '5 minute lookback', value: 10, display: '10 rows, 1 order lost', tone: 'before' },
+    { label: '15 minute lookback', value: 13, display: '13 rows, 0 lost', tone: 'after' },
+  ]}
+  caption="From the replay above, matched in PostgreSQL 16.15. 7 orders and 8 row versions in total, so every read past 8 is a re-read."
+/>
+
+Re-reads mean your write must be idempotent. Flip the widget to `INSERT (append)` with a 15 minute lookback: 13 rows in the target, 5 orders duplicated. With `MERGE` on `order_id` it's 7 rows, one per order.
+
+```sql
+MERGE INTO wh_orders t
+USING batch s
+ON t.order_id = s.order_id
+WHEN MATCHED AND s.updated_at >= t.updated_at THEN
+  UPDATE SET status = s.status, updated_at = s.updated_at
+WHEN NOT MATCHED THEN
+  INSERT VALUES (s.order_id, s.status, s.updated_at);
+```
+
+The `s.updated_at >= t.updated_at` guard matters. It stops a re-read of an old version from overwriting a newer one. One catch: `batch` must hold 1 row per `order_id`. PostgreSQL refuses a `MERGE` that would touch the same target row twice, so dedupe the batch first (latest `updated_at` wins). I wrote more about idempotent writes in [Make reruns boring](../make-reruns-boring/).
+
+This is also why tools ship a lookback setting. dbt's microbatch strategy has a [`lookback` config](https://docs.getdbt.com/reference/resource-configs/lookback) "to capture late-arriving records", which reprocesses a number of previous batches (default 1).
+
+## Leak 2: ties when you page
+
+Big first loads often page through the table: read 10,000 rows, move the watermark to the last row's `updated_at`, repeat.
+
+Now give 3 rows the same timestamp. That's normal: one `UPDATE` that ships 3 orders stamps all 3 with the same `now()`. Here's what I got with a page size of 3 and 5 rows, where orders 3, 4 and 5 share 09:03:
+
+<Matrix
+  title="Paging 5 rows, 3 per page, orders 3 to 5 tied at 09:03 (measured)"
+  columns={['Filter', 'Rows read', 'What happened']}
+  rows={[
+    ['updated_at > wm', '1, 2, 3', 'Page 1 ends on order 3 at 09:03. Page 2 asks for > 09:03. Orders 4 and 5 are lost.'],
+    ['updated_at >= wm', '1, 2, 3, then 3, 4, 5 forever', 'Page 2 is all 09:03 and fills the page, so the watermark never moves. The job never finishes.'],
+    ['(updated_at, order_id) > (wm, last_id)', '1, 2, 3, 4, 5', 'Each row has a unique position. Nothing lost, nothing repeated.'],
+  ]}
+/>
+
+The fix is a **keyset cursor**: make the bookmark a pair, the timestamp plus a unique key, and compare them together.
+
+```sql
+SELECT order_id, status, updated_at
+FROM orders
+WHERE (updated_at, order_id) > (:wm_ts, :wm_id)
+ORDER BY updated_at, order_id
+LIMIT 10000;
+```
+
+PostgreSQL compares [row constructors](https://www.postgresql.org/docs/16/functions-comparisons.html#ROW-WISE-COMPARISON) left to right, which is exactly the tiebreak you want. In an engine without row comparison, write it out: `updated_at > :wm_ts OR (updated_at = :wm_ts AND order_id > :wm_id)`.
+
+## Leak 3: changes that never touch updated_at
+
+A watermark only sees what moves the timestamp. Two common things don't.
+
+**Updates that don't set it.** `DEFAULT now()` only fills the column on `INSERT`. I ran `UPDATE orders SET status = 'shipped'` and `updated_at` didn't change. Unless every writer sets it, or a trigger does, that change is invisible to the extract. Think of the one-off fix script someone ran by hand.
+
+**Hard deletes.** A deleted row has no `updated_at` left to compare. After I deleted order 2, the next extract returned nothing. Nothing will ever tell the warehouse to remove it.
+
+You can patch these: a trigger that sets `updated_at` on every update, soft deletes with a `deleted_at` column, a nightly count or row-level diff to catch drift (see [Totals lie. Diff the rows.](../totals-lie-diff-the-rows/)). Or you can read the change log itself.
+
+## When to stop patching: CDC
+
+Change data capture reads the database's own log of committed changes instead of querying the table. In PostgreSQL that's logical decoding of the write-ahead log, which tools like [Debezium](https://debezium.io/documentation/reference/stable/connectors/postgresql.html) build on.
+
+It fixes all 3 leaks at once, for one reason in the PostgreSQL docs: [concurrent transactions are decoded in commit order](https://www.postgresql.org/docs/16/logicaldecoding-output-plugin.html), and rolled-back ones never show up. Deletes are changes too, so they come through.
+
+I reran leak 1 with a logical replication slot (`test_decoding`, `wal_level = logical`):
+
+```text
+BEGIN 919
+table public.orders: INSERT: order_id[integer]:2 status[text]:'placed' ...
+COMMIT 919
+BEGIN 918
+table public.orders: INSERT: order_id[integer]:1 status[text]:'placed' ...
+COMMIT 918
+BEGIN 920
+table public.orders: DELETE: order_id[integer]:2
+COMMIT 920
+```
+
+Transaction 918 started first and stamped order 1 first, but it arrives second, because it committed second. Nothing to look back for. The delete is right there too.
+
+The cost is operational. You need `wal_level = logical` (a restart, as it was here), a replication slot, a connector to run, and someone watching the slot: [the docs warn](https://www.postgresql.org/docs/16/logicaldecoding-explanation.html) that a slot nobody reads still stops WAL from being removed, which keeps eating storage.
+
+<Matrix
+  title="Which approach catches which leak"
+  columns={['Approach', 'Late commits', 'Ties when paging', 'Updates without updated_at', 'Hard deletes', 'Cost']}
+  rows={[
+    ['updated_at > watermark', 'No', 'No', 'No', 'No', 'Cheapest'],
+    ['+ lookback + MERGE', 'Yes, if lookback covers the longest transaction', 'No', 'No', 'No', 'Re-reads every run'],
+    ['+ keyset cursor (updated_at, id)', 'Same as above', 'Yes', 'No', 'No', 'Index on both columns'],
+    ['+ trigger and soft deletes', 'Same as above', 'Same as above', 'Yes', 'Yes, as updates', 'Schema change in the source'],
+    ['CDC from the WAL', 'Yes', 'Not needed', 'Yes', 'Yes', 'A slot and a connector to run'],
+  ]}
+  chips={{ Yes: 'signal', No: 'caution' }}
+/>
+
+My take: for most tables, watermark plus lookback plus `MERGE` plus a keyset cursor is plenty, and it's what I'd build first. Reach for CDC when deletes matter, when you can't trust every writer to set `updated_at`, or when you need changes in seconds rather than minutes.
+
+## In the interview
+
+**How it's asked.** "Design an incremental load from a large OLTP table." Or the sneaky version: "Your incremental pipeline's row counts slowly drift from the source. Why?"
+
+**What a strong answer covers:**
+
+1. Start with the watermark, and say what it assumes: every future change gets a newer `updated_at`.
+2. Name the late commit leak and why it happens: the stamp is taken before the commit. Say how long transactions get in this system.
+3. Fix: a lookback at least that long, plus an idempotent `MERGE` with a "newer wins" guard.
+4. Mention ties and the keyset cursor if the load pages.
+5. Say what the watermark can't see: hard deletes and writers that skip `updated_at`. Offer soft deletes or CDC.
+6. Close with how you'd know it's working: compare counts or keys with the source on a schedule.
+
+**Likely follow-ups:**
+
+- "Why not `>=`?" It re-reads the rows at exactly the watermark's timestamp. That covers one narrow case, a late row with that exact stamp, but not late commits in general. It needs an idempotent write anyway, and when paging it can loop forever.
+- "How do you pick the lookback?" From the longest write transaction you can expect. In PostgreSQL you can watch `xact_start` in `pg_stat_activity`, and on version 17 and later cap it with `transaction_timeout`.
+- "Where do you store the watermark?" Somewhere written in the same step as the data, or derived from the target itself (`max(updated_at)` in the warehouse), so a crash between the 2 can't skip a window.
+- "Why not CDC everywhere?" Slots, connectors and WAL retention are real operational work. Worth it for some tables, not all.
+
+## Cheat sheet
+
+<Callout label="Screenshot this">
+- `now()` in PostgreSQL is the transaction start time. A row can be stamped long before anyone can see it.
+- Lookback must be at least the longest gap between stamp and commit. Shorter is luck.
+- Lookback means re-reads, so the write must be a `MERGE` with `WHEN MATCHED AND s.updated_at >= t.updated_at`.
+- Paging? Use `(updated_at, id) > (:ts, :id)`, never `updated_at` alone.
+- `DEFAULT now()` doesn't fire on `UPDATE`. Use a trigger or make every writer set it.
+- A watermark never sees a hard delete. Soft-delete, reconcile, or use CDC.
+- CDC reads changes in commit order, so late commits stop being a problem.
+</Callout>
+
+## How I tested this
+
+Everything marked measured ran in this session on PostgreSQL 16.15 (Ubuntu 24.04 package), Python 3.13.18 and psycopg 3.3.9, with separate connections for each writer and the extractor. The experiments, in order:
+
+1. Late commit: writer A inserts and waits 1 second, writer B inserts and commits, extract, A commits, extract again. Run once with no lookback, once with a 5 second lookback and `MERGE`.
+2. Ties: 5 rows, 3 sharing one `updated_at`, paged 3 at a time with `>`, `>=` and a `(updated_at, order_id)` cursor.
+3. The late commit again with `DEFAULT clock_timestamp()`.
+4. A hard delete, then an extract.
+5. The late commit and delete through a `test_decoding` replication slot.
+6. An `UPDATE` that doesn't set `updated_at`.
+
+The widget's scenario is made up for the post, but its outcomes aren't guessed: each of its 6 settings was replayed in PostgreSQL with real transactions and matched the widget row for row. The random-scenario check ran the widget's logic against a separate brute-force version, 5 runs per scenario and 5 lookbacks each. An independent fact-check caught a bug in my first random generator that never produced a loss at all; the numbers above are from the fixed one. Timings here are wall-clock seconds on a small sandbox and only matter for their order, not their size.
+
+## References
+
+- PostgreSQL 16 docs: [Current date/time functions](https://www.postgresql.org/docs/16/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT) (`now()` is the transaction start time)
+- PostgreSQL 16 docs: [Row constructor comparison](https://www.postgresql.org/docs/16/functions-comparisons.html#ROW-WISE-COMPARISON)
+- PostgreSQL 16 docs: [MERGE](https://www.postgresql.org/docs/16/sql-merge.html)
+- PostgreSQL 16 docs: [Logical decoding output plugin callbacks](https://www.postgresql.org/docs/16/logicaldecoding-output-plugin.html) (commit order) and [logical decoding concepts](https://www.postgresql.org/docs/16/logicaldecoding-explanation.html) (replication slots and WAL retention)
+- PostgreSQL 16 docs: [The cumulative statistics system](https://www.postgresql.org/docs/16/monitoring-stats.html) (`pg_stat_activity.xact_start`)
+- PostgreSQL 17 docs: [Client connection defaults](https://www.postgresql.org/docs/17/runtime-config-client.html) (`transaction_timeout`)
+- dbt docs: [Configure incremental models](https://docs.getdbt.com/docs/build/incremental-models) and [lookback](https://docs.getdbt.com/reference/resource-configs/lookback)
+- Debezium docs: [Debezium connector for PostgreSQL](https://debezium.io/documentation/reference/stable/connectors/postgresql.html)

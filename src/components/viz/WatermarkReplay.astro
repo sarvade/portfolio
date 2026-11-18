@@ -1,0 +1,634 @@
+---
+/*
+  Interactive: replay a high-watermark incremental extract.
+  Pick a lookback and a write mode. 3 extract runs read the source table; each
+  cell shows what happened to each row version in each run, and the last
+  column shows whether the order ever reached the warehouse.
+
+  Rules live in watermark-replay.ts and are shared with the server render, so
+  without JavaScript this shows the default state (no lookback, MERGE) as a
+  complete table.
+*/
+import {
+  DEFAULT_STATE,
+  LOOKBACKS,
+  LOOKBACK_LABEL,
+  RUNS,
+  VERSIONS,
+  WRITES,
+  WRITE_LABEL,
+  cell,
+  clock,
+  delay,
+  replay,
+  summary,
+  whereClause,
+  type Cell,
+} from './watermark-replay';
+
+interface Props {
+  /** Prefix for input names, so two widgets on one page stay independent. */
+  id?: string;
+  title?: string;
+  caption?: string;
+}
+
+const { id = 'wmr', title = 'Replay the extract', caption } = Astro.props;
+
+const r = replay(DEFAULT_STATE.lookback, DEFAULT_STATE.write);
+const CELL_LABEL: Record<Cell, string> = {
+  read: 'read',
+  reread: 're-read',
+  pending: 'not committed',
+  skipped: 'skipped',
+  gone: 'replaced',
+};
+const cellText = (c: Cell, lost: boolean) => (c === 'skipped' && lost ? 'missed' : CELL_LABEL[c]);
+---
+
+<figure class="wmr" data-wmr data-prefix={id}>
+  <p class="wmr-head">
+    <span class="wmr-kicker">Interactive</span>
+    <span class="wmr-title">{title}</span>
+  </p>
+  <p class="wmr-hint">
+    An extract runs at 09:10, 09:20 and 09:30. Each row version has the updated_at it was stamped with and the time
+    its transaction committed. Orders 103 and 106 sit in long transactions. Order 102 is written twice.
+  </p>
+
+  <div class="wmr-controls">
+    <fieldset class="wmr-field">
+      <legend class="wmr-label">Read filter</legend>
+      <div class="wmr-seg">
+        {
+          LOOKBACKS.map((l) => (
+            <label>
+              <input type="radio" name={`${id}-lookback`} value={l} checked={l === DEFAULT_STATE.lookback} disabled />
+              <span>{LOOKBACK_LABEL[l]}</span>
+            </label>
+          ))
+        }
+      </div>
+    </fieldset>
+    <fieldset class="wmr-field">
+      <legend class="wmr-label">Write to the warehouse</legend>
+      <div class="wmr-seg">
+        {
+          WRITES.map((w) => (
+            <label>
+              <input type="radio" name={`${id}-write`} value={w} checked={w === DEFAULT_STATE.write} disabled />
+              <span>{WRITE_LABEL[w]}</span>
+            </label>
+          ))
+        }
+      </div>
+    </fieldset>
+  </div>
+
+  <ol class="wmr-runs">
+    {
+      r.runs.map((run, k) => (
+        <li class="wmr-run" data-run={k}>
+          <span class="wmr-run-at">Run {clock(run.at)}</span>
+          <code class="wmr-where" data-where>
+            {whereClause(run.lower, DEFAULT_STATE.lookback)}
+          </code>
+          <span class="wmr-run-out" data-out>
+            {run.read.length} read, watermark {run.watermarkAfter === null ? 'unset' : clock(run.watermarkAfter)}
+          </span>
+        </li>
+      ))
+    }
+  </ol>
+
+  <div class="wmr-scroll" role="region" aria-label="Row versions and what each run did with them" tabindex="0">
+    <table class="wmr-table">
+      <caption class="wmr-vh">Each source row version, what each extract run did with it, and the outcome</caption>
+      <thead>
+        <tr>
+          <th scope="col">order</th>
+          <th scope="col">updated_at, commit</th>
+          {RUNS.map((t) => <th scope="col">run {clock(t)}</th>)}
+          <th scope="col">outcome</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          VERSIONS.map((v, i) => (
+            <tr class="wmr-row" data-version={i} style={`--r: ${i}`}>
+              <th scope="row" class="wmr-mono">
+                {v.orderId}
+                <span class="wmr-sub">{v.status}</span>
+              </th>
+              <td class="wmr-mono">
+                {clock(v.stamped)}
+                <span class:list={['wmr-sub', { 'is-late': delay(v) > 0 }]}>
+                  {delay(v) > 0 ? `commits ${clock(v.committed)}` : 'commits at once'}
+                </span>
+              </td>
+              {RUNS.map((_, k) => {
+                const c = cell(r, k, i);
+                const lost = r.fate[i] === 'lost';
+                return (
+                  <td class="wmr-mono" data-cell={k} data-label={`run ${clock(RUNS[k])}`}>
+                    <span class:list={['wmr-pill', `is-${c === 'skipped' && lost ? 'missed' : c}`]}>{cellText(c, lost)}</span>
+                  </td>
+                );
+              })}
+              <td class="wmr-mono" data-fate data-label="outcome">
+                <span class:list={['wmr-fate', `is-${r.fate[i]}`]}>{r.fate[i]}</span>
+              </td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
+
+  <div class="wmr-result">
+    <p class="wmr-result-label">Result</p>
+    <p class="wmr-summary" data-summary aria-live="polite">{summary(DEFAULT_STATE)}</p>
+  </div>
+
+  {caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<script>
+  import {
+    cell,
+    clock,
+    replay,
+    summary,
+    whereClause,
+    type Cell,
+    type Lookback,
+    type Write,
+  } from './watermark-replay';
+
+  const LABEL: Record<Cell, string> = {
+    read: 'read',
+    reread: 're-read',
+    pending: 'not committed',
+    skipped: 'skipped',
+    gone: 'replaced',
+  };
+
+  for (const root of document.querySelectorAll<HTMLElement>('[data-wmr]')) {
+    const prefix = root.dataset.prefix ?? 'wmr';
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const summaryEl = root.querySelector<HTMLElement>('[data-summary]');
+    const runEls = [...root.querySelectorAll<HTMLElement>('[data-run]')];
+    const rowEls = [...root.querySelectorAll<HTMLElement>('[data-version]')];
+
+    const read = (field: string) =>
+      root.querySelector<HTMLInputElement>(`input[name="${prefix}-${field}"]:checked`)?.value ?? '';
+
+    const update = () => {
+      const lookback = Number(read('lookback')) as Lookback;
+      const write = read('write') as Write;
+      const r = replay(lookback, write);
+      runEls.forEach((el, k) => {
+        const run = r.runs[k];
+        const where = el.querySelector<HTMLElement>('[data-where]');
+        if (where) where.textContent = whereClause(run.lower, lookback);
+        const out = el.querySelector<HTMLElement>('[data-out]');
+        if (out)
+          out.textContent = `${run.read.length} read, watermark ${run.watermarkAfter === null ? 'unset' : clock(run.watermarkAfter)}`;
+      });
+      for (const tr of rowEls) {
+        const i = Number(tr.dataset.version);
+        const lost = r.fate[i] === 'lost';
+        tr.querySelectorAll<HTMLElement>('[data-cell]').forEach((td) => {
+          const c = cell(r, Number(td.dataset.cell), i);
+          const key = c === 'skipped' && lost ? 'missed' : c;
+          const pill = td.querySelector<HTMLElement>('.wmr-pill');
+          if (pill) {
+            pill.className = `wmr-pill is-${key}`;
+            pill.textContent = key === 'missed' ? 'missed' : LABEL[c];
+          }
+        });
+        const fate = tr.querySelector<HTMLElement>('[data-fate] .wmr-fate');
+        if (fate) {
+          fate.className = `wmr-fate is-${r.fate[i]}`;
+          fate.textContent = r.fate[i];
+        }
+      }
+      if (summaryEl) summaryEl.textContent = summary({ lookback, write });
+    };
+
+    for (const input of root.querySelectorAll<HTMLInputElement>('input[type="radio"]')) {
+      input.disabled = false;
+      input.addEventListener('change', update);
+    }
+    root.classList.add('is-live');
+    update();
+
+    // The first time the widget scrolls into view, the rows appear one after another.
+    if (!reduce.matches && 'IntersectionObserver' in window) {
+      root.classList.add('is-armed');
+      const io = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((e) => e.isIntersecting)) {
+            root.classList.add('is-in-view');
+            io.disconnect();
+          }
+        },
+        { threshold: 0.2 },
+      );
+      io.observe(root);
+    }
+  }
+</script>
+
+<style>
+  .wmr {
+    container-type: inline-size;
+    margin-block: var(--space-6);
+    padding: var(--space-5);
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-m);
+    background-color: var(--surface);
+    background-image:
+      linear-gradient(var(--grid) 1px, transparent 1px),
+      linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+    background-size: 24px 24px;
+  }
+
+  .wmr code,
+  .wmr-mono {
+    font-family: var(--font-mono);
+  }
+
+  .wmr-vh {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .wmr-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--space-1) var(--space-3);
+  }
+
+  .wmr-kicker,
+  .wmr-result-label {
+    color: var(--signal);
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .wmr-title {
+    color: var(--text);
+    font-size: var(--text-md);
+    font-weight: 650;
+    line-height: 1.25;
+  }
+
+  .wmr-hint {
+    margin-top: var(--space-2);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+
+  .wmr-controls {
+    display: grid;
+    gap: var(--space-3);
+    margin-top: var(--space-4);
+  }
+
+  .wmr-field {
+    display: grid;
+    gap: var(--space-1);
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .wmr-label {
+    float: left;
+    padding: 0;
+    color: var(--text);
+    font-size: var(--text-sm);
+    font-weight: 650;
+    line-height: 1.3;
+  }
+
+  /* Segmented control built from real radio buttons */
+  .wmr-seg {
+    display: inline-flex;
+    flex-wrap: wrap;
+    justify-self: start;
+    max-width: 100%;
+    border: 1px solid var(--rule-strong);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+
+  .wmr-seg label {
+    position: relative;
+    display: flex;
+    flex: 1 1 auto;
+  }
+
+  .wmr-seg label + label {
+    border-left: 1px solid var(--rule-strong);
+  }
+
+  .wmr-seg input {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+
+  .wmr-seg span {
+    flex: 1 1 auto;
+    padding: 0.35rem 0.8rem;
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    font-weight: 550;
+    line-height: 1.3;
+    text-align: center;
+  }
+
+  .wmr-seg input:checked + span {
+    background: var(--signal);
+    color: var(--on-signal);
+  }
+
+  .wmr-seg input:focus-visible + span {
+    outline: 2px solid var(--signal);
+    outline-offset: -4px;
+    box-shadow: inset 0 0 0 4px var(--bg);
+  }
+
+  .wmr-seg input:disabled {
+    cursor: default;
+  }
+
+  .wmr:not(.is-live) .wmr-seg input:not(:checked) + span {
+    color: var(--text-muted);
+  }
+
+  .wmr-runs {
+    display: grid;
+    gap: var(--space-2);
+    margin: var(--space-4) 0 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .wmr-run {
+    display: grid;
+    grid-template-columns: 6.5rem minmax(0, 1fr) auto;
+    align-items: baseline;
+    gap: var(--space-1) var(--space-3);
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius-s);
+    background: var(--bg);
+    font-size: 0.8125rem;
+  }
+
+  .wmr-run-at {
+    color: var(--signal);
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+  }
+
+  .wmr-where {
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
+
+  .wmr-run-out {
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+  }
+
+  .wmr-scroll {
+    margin-top: var(--space-4);
+    overflow-x: auto;
+  }
+
+  .wmr-scroll:focus-visible {
+    outline: 2px solid var(--signal);
+    outline-offset: 2px;
+  }
+
+  .wmr-table {
+    width: 100%;
+    min-width: 34rem;
+    border-collapse: separate;
+    border-spacing: 0 3px;
+    font-size: 0.8125rem;
+  }
+
+  .wmr-table th,
+  .wmr-table td {
+    padding: 0.4rem var(--space-2);
+    text-align: left;
+    vertical-align: middle;
+  }
+
+  .wmr-table thead th {
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 0.6875rem;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .wmr-row > * {
+    background: var(--bg);
+    color: var(--text);
+    font-weight: 500;
+    transition:
+      opacity 0.4s ease,
+      transform 0.4s ease;
+    transition-delay: calc(var(--r, 0) * 50ms);
+  }
+
+  .wmr-row > :first-child {
+    border-radius: 6px 0 0 6px;
+  }
+
+  .wmr-row > :last-child {
+    border-radius: 0 6px 6px 0;
+  }
+
+  .wmr.is-armed:not(.is-in-view) .wmr-row > * {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+
+  .wmr-sub {
+    display: block;
+    color: var(--text-muted);
+    font-size: 0.6875rem;
+    font-weight: 500;
+  }
+
+  .wmr-sub.is-late {
+    color: var(--caution);
+    font-weight: 650;
+  }
+
+  .wmr-pill,
+  .wmr-fate {
+    display: inline-block;
+    padding: 0.1rem 0.4rem;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    font-size: 0.6875rem;
+    font-weight: 600;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+
+  .wmr-pill.is-read,
+  .wmr-fate.is-loaded {
+    background: var(--signal);
+    color: var(--on-signal);
+  }
+
+  .wmr-pill.is-reread {
+    border-color: var(--signal);
+    color: var(--text);
+  }
+
+  .wmr-pill.is-pending,
+  .wmr-pill.is-skipped,
+  .wmr-pill.is-gone,
+  .wmr-fate.is-superseded {
+    color: var(--text-muted);
+  }
+
+  .wmr-pill.is-missed,
+  .wmr-fate.is-lost {
+    border-color: var(--caution);
+    color: var(--caution);
+    font-weight: 700;
+  }
+
+  .wmr-result {
+    margin-top: var(--space-4);
+    padding: var(--space-3) var(--space-4);
+    border: 1.5px solid var(--signal);
+    border-radius: 10px;
+    background: var(--bg);
+  }
+
+  .wmr-summary {
+    margin-top: var(--space-1);
+    color: var(--text);
+    font-size: var(--text-base);
+    font-weight: 600;
+    line-height: 1.45;
+  }
+
+  figcaption {
+    margin-top: var(--space-4);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+
+  @container (max-width: 560px) {
+    .wmr-run {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    /* On narrow screens each row version becomes a small card: the order and
+       its timestamps on top, then the 3 runs and the outcome, each labeled. */
+    .wmr-table {
+      min-width: 0;
+    }
+
+    .wmr-table thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+
+    .wmr-table tbody {
+      display: grid;
+      gap: var(--space-2);
+    }
+
+    .wmr-row {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      border-radius: 6px;
+      background: var(--bg);
+    }
+
+    .wmr-row > * {
+      background: transparent;
+    }
+
+    .wmr-row > th {
+      grid-column: span 1;
+    }
+
+    .wmr-row > td:nth-child(2) {
+      grid-column: span 3;
+    }
+
+    .wmr-row > [data-label]::before {
+      content: attr(data-label);
+      display: block;
+      margin-bottom: 0.2rem;
+      color: var(--text-muted);
+      font-size: 0.625rem;
+      font-weight: 600;
+    }
+
+    .wmr-pill,
+    .wmr-fate {
+      white-space: normal;
+    }
+  }
+
+  @container (max-width: 380px) {
+    .wmr {
+      padding: var(--space-4);
+    }
+
+    .wmr-seg span {
+      padding-inline: 0.5rem;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .wmr-row > * {
+      transition: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .wmr-seg input:checked + span {
+      outline: 2px solid CanvasText;
+      outline-offset: -3px;
+    }
+
+    .wmr-pill,
+    .wmr-fate {
+      border-color: CanvasText;
+    }
+  }
+</style>
