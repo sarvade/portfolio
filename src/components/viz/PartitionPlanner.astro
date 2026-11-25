@@ -1,0 +1,595 @@
+---
+/*
+  Interactive: how many tasks will Spark run? Two modes.
+
+  mode="read": pick a table, the number of cores and maxPartitionBytes, and see
+  the split size formula with real numbers, the number of read tasks, waves and
+  the size of each task.
+  mode="shuffle": pick a shuffle size, the number of cores, spark.sql.shuffle.partitions
+  and the AQE setting, and see how many tasks run after the shuffle.
+
+  Rules live in partition-sizing.ts (ported from Spark v4.3.0) and are shared
+  with the server render, so without JavaScript this shows the default state
+  plus a table of the real runs it was checked against.
+*/
+import {
+  AQE_OPTIONS,
+  CORE_OPTIONS,
+  DEFAULT_READ_INPUTS,
+  DEFAULT_SHUFFLE_INPUTS,
+  MAX_PARTITION_OPTIONS,
+  READ_TABLES,
+  SHUFFLE_OPTIONS,
+  SHUFFLE_PARTITION_OPTIONS,
+  fmt,
+  readScenario,
+  shuffleScenario,
+} from './partition-sizing';
+
+interface Props {
+  mode: 'read' | 'shuffle';
+  /** Prefix for input names, so two widgets on one page stay independent. */
+  id?: string;
+  title?: string;
+  caption?: string;
+}
+
+const { mode, id = `ppl-${mode}`, caption } = Astro.props;
+const title =
+  Astro.props.title ?? (mode === 'read' ? 'How many read tasks?' : 'How many tasks after the shuffle?');
+
+/** At most this many task cells are drawn; the rest are counted in words. */
+const MAX_CELLS = 64;
+
+const fields =
+  mode === 'read'
+    ? [
+        {
+          key: 'table',
+          legend: 'Table',
+          setting: '',
+          options: READ_TABLES.map((t) => [t.key, t.label]),
+          value: DEFAULT_READ_INPUTS.table,
+        },
+        {
+          key: 'cores',
+          legend: 'Cores in the cluster',
+          setting: 'defaultParallelism',
+          options: CORE_OPTIONS.map((c) => [String(c), String(c)]),
+          value: String(DEFAULT_READ_INPUTS.cores),
+        },
+        {
+          key: 'mpb',
+          legend: 'Max partition bytes',
+          setting: 'spark.sql.files.maxPartitionBytes',
+          options: MAX_PARTITION_OPTIONS.map((m) => [String(m), `${m} MB`]),
+          value: String(DEFAULT_READ_INPUTS.maxPartitionMb),
+        },
+      ]
+    : [
+        {
+          key: 'shuffle',
+          legend: 'Shuffle data',
+          setting: '',
+          options: SHUFFLE_OPTIONS.map((o) => [o.key, o.label]),
+          value: DEFAULT_SHUFFLE_INPUTS.shuffle,
+        },
+        {
+          key: 'cores',
+          legend: 'Cores in the cluster',
+          setting: 'defaultParallelism',
+          options: CORE_OPTIONS.map((c) => [String(c), String(c)]),
+          value: String(DEFAULT_SHUFFLE_INPUTS.cores),
+        },
+        {
+          key: 'sp',
+          legend: 'Shuffle partitions',
+          setting: 'spark.sql.shuffle.partitions',
+          options: SHUFFLE_PARTITION_OPTIONS.map((p) => [String(p), String(p)]),
+          value: String(DEFAULT_SHUFFLE_INPUTS.shufflePartitions),
+        },
+        {
+          key: 'aqe',
+          legend: 'Adaptive query execution',
+          setting: '',
+          options: AQE_OPTIONS.map((a) => [a.key, a.label]),
+          value: DEFAULT_SHUFFLE_INPUTS.aqe,
+        },
+      ];
+
+const readResult = mode === 'read' ? readScenario(DEFAULT_READ_INPUTS) : null;
+const shuffleResult = mode === 'shuffle' ? shuffleScenario(DEFAULT_SHUFFLE_INPUTS) : null;
+const r = (readResult ?? shuffleResult)!;
+const taskBytes = readResult ? readResult.plan.partitions : shuffleResult!.taskBytes;
+const tasks = taskBytes.length;
+const largest = Math.max(...taskBytes);
+const drawn = taskBytes.slice(0, MAX_CELLS);
+
+const MEASURED =
+  mode === 'read'
+    ? [
+        { setup: 'orders, 4 cores, 128 MB', spark: '12 tasks' },
+        { setup: 'orders, 4 cores, 256 MB', spark: '8 tasks' },
+        { setup: '1,000 tiny files, 4 cores, 128 MB', spark: '32 tasks' },
+        { setup: '11 file layouts x 24 settings of cores, maxPartitionBytes and open cost (sparse placeholder files, planning only)', spark: 'All 264 cases match this widget' },
+      ]
+    : [
+        { setup: '208 MB, 4 cores, 200, AQE off', spark: '200 tasks, 200 files' },
+        { setup: '208 MB, 4 cores, 200, AQE on (default)', spark: '5 tasks, 5 files' },
+        { setup: '208 MB, 4 cores, 200, parallelismFirst=false', spark: '4 tasks, 4 files' },
+      ];
+---
+
+<figure class="ppl" data-ppl data-mode={mode} data-prefix={id} data-max={MAX_CELLS}>
+  <p class="ppl-head">
+    <span class="ppl-kicker">Interactive</span>
+    <span class="ppl-title">{title}</span>
+  </p>
+  <p class="ppl-hint">
+    {
+      mode === 'read'
+        ? 'Spark cuts files into splits and packs the splits into read tasks. Change the table, the cluster or the setting and watch the task count.'
+        : 'After a shuffle, Spark starts with spark.sql.shuffle.partitions partitions. With AQE on it merges small neighbours. This assumes the shuffle data is spread evenly (no skew).'
+    }
+  </p>
+
+  <div class="ppl-controls">
+    {
+      fields.map((f) => (
+        <fieldset class="ppl-field">
+          <legend class="ppl-label">
+            {f.legend}
+            {f.setting && <code class="ppl-setting">{f.setting}</code>}
+          </legend>
+          <div class="ppl-seg">
+            {f.options.map(([value, label]) => (
+              <label>
+                <input type="radio" name={`${id}-${f.key}`} value={value} checked={f.value === value} disabled />
+                <span>{label}</span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+      ))
+    }
+  </div>
+
+  <p class="ppl-formula"><code data-formula>{r.formula}</code></p>
+
+  <dl class="ppl-stats">
+    <div>
+      <dt>Tasks</dt>
+      <dd data-stat="tasks">{tasks.toLocaleString('en-US')}</dd>
+    </div>
+    <div>
+      <dt>Waves</dt>
+      <dd data-stat="waves">{r.waves.toLocaleString('en-US')}</dd>
+    </div>
+    <div>
+      <dt>Largest task</dt>
+      <dd data-stat="largest">{fmt(largest)}</dd>
+    </div>
+  </dl>
+
+  <div class="ppl-strip-wrap" aria-hidden="true">
+    <p class="ppl-strip-label">One block per task, width = data it reads</p>
+    <div class="ppl-strip" data-strip>
+      {drawn.map((b, i) => <span class="ppl-cell" style={`flex-grow: ${b}; --i: ${i}`} />)}
+    </div>
+    <p class="ppl-more" data-more hidden={tasks <= MAX_CELLS}>
+      {tasks > MAX_CELLS ? `First ${MAX_CELLS} of ${tasks.toLocaleString('en-US')} tasks shown` : ''}
+    </p>
+  </div>
+
+  <div class="ppl-result">
+    <p class="ppl-result-label">Result</p>
+    <p class="ppl-summary" data-summary aria-live="polite">{r.summary}</p>
+  </div>
+
+  <details class="ppl-all">
+    <summary>The real Spark runs this was checked against</summary>
+    <div class="ppl-tablewrap">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">Setup</th>
+            <th scope="col">What Spark 4.3.0 did</th>
+          </tr>
+        </thead>
+        <tbody>
+          {
+            MEASURED.map((m) => (
+              <tr>
+                <td>{m.setup}</td>
+                <td>{m.spark}</td>
+              </tr>
+            ))
+          }
+        </tbody>
+      </table>
+    </div>
+  </details>
+
+  {caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<script>
+  import { fmt, readScenario, shuffleScenario, type ReadInputs, type ShuffleInputs } from './partition-sizing';
+
+  for (const root of document.querySelectorAll<HTMLElement>('[data-ppl]')) {
+    const mode = root.dataset.mode;
+    const prefix = root.dataset.prefix ?? 'ppl';
+    const max = Number(root.dataset.max ?? 64);
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const q = <T extends HTMLElement>(sel: string) => root.querySelector<T>(sel);
+    const value = (field: string) =>
+      root.querySelector<HTMLInputElement>(`input[name="${prefix}-${field}"]:checked`)?.value ?? '';
+
+    const update = () => {
+      let bytes: number[];
+      let waves: number;
+      let formula: string;
+      let summary: string;
+      if (mode === 'read') {
+        const r = readScenario({
+          table: value('table'),
+          cores: Number(value('cores')),
+          maxPartitionMb: Number(value('mpb')),
+        } as ReadInputs);
+        ({ waves, formula, summary } = r);
+        bytes = r.plan.partitions;
+      } else {
+        const r = shuffleScenario({
+          shuffle: value('shuffle'),
+          cores: Number(value('cores')),
+          shufflePartitions: Number(value('sp')),
+          aqe: value('aqe'),
+        } as ShuffleInputs);
+        ({ waves, formula, summary } = r);
+        bytes = r.taskBytes;
+      }
+      const set = (sel: string, text: string) => {
+        const el = q(sel);
+        if (el) el.textContent = text;
+      };
+      set('[data-formula]', formula);
+      set('[data-stat="tasks"]', bytes.length.toLocaleString('en-US'));
+      set('[data-stat="waves"]', waves.toLocaleString('en-US'));
+      set('[data-stat="largest"]', fmt(Math.max(...bytes)));
+      set('[data-summary]', summary);
+      const strip = q('[data-strip]');
+      if (strip) {
+        strip.replaceChildren(
+          ...bytes.slice(0, max).map((b, i) => {
+            const cell = document.createElement('span');
+            cell.className = 'ppl-cell';
+            cell.style.flexGrow = String(b);
+            cell.style.setProperty('--i', String(i));
+            return cell;
+          }),
+        );
+      }
+      const more = q('[data-more]');
+      if (more) {
+        more.hidden = bytes.length <= max;
+        more.textContent = bytes.length > max ? `First ${max} of ${bytes.length.toLocaleString('en-US')} tasks shown` : '';
+      }
+    };
+
+    for (const input of root.querySelectorAll<HTMLInputElement>('input[type="radio"]')) {
+      input.disabled = false;
+      input.addEventListener('change', update);
+    }
+    root.classList.add('is-live');
+    update();
+
+    // The first time the widget scrolls into view, the task blocks appear one after another.
+    if (!reduce.matches && 'IntersectionObserver' in window) {
+      root.classList.add('is-armed');
+      const io = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((e) => e.isIntersecting)) {
+            root.classList.add('is-in');
+            io.disconnect();
+          }
+        },
+        { threshold: 0.25 },
+      );
+      io.observe(root);
+    }
+  }
+</script>
+
+<style>
+  .ppl {
+    container-type: inline-size;
+    margin-block: var(--space-6);
+    padding: var(--space-5);
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-m);
+    background-color: var(--surface);
+    background-image:
+      linear-gradient(var(--grid) 1px, transparent 1px),
+      linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+    background-size: 24px 24px;
+  }
+
+  .ppl code {
+    font-family: var(--font-mono);
+    font-size: 0.86em;
+  }
+
+  .ppl-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--space-1) var(--space-3);
+  }
+
+  .ppl-kicker,
+  .ppl-result-label {
+    color: var(--signal);
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .ppl-title {
+    color: var(--text);
+    font-size: var(--text-md);
+    font-weight: 650;
+    line-height: 1.25;
+  }
+
+  .ppl-hint {
+    margin-top: var(--space-2);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+
+  .ppl-controls {
+    display: grid;
+    gap: var(--space-3);
+    margin-top: var(--space-4);
+  }
+
+  .ppl-field {
+    display: grid;
+    gap: var(--space-1);
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .ppl-label {
+    float: left;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0 var(--space-2);
+    padding: 0;
+    color: var(--text);
+    font-size: var(--text-sm);
+    font-weight: 650;
+    line-height: 1.3;
+  }
+
+  .ppl-setting {
+    color: var(--text-muted);
+    font-weight: 400;
+    overflow-wrap: anywhere;
+  }
+
+  /* Segmented control built from real radio buttons */
+  .ppl-seg {
+    display: inline-flex;
+    flex-wrap: wrap;
+    justify-self: start;
+    max-width: 100%;
+    border: 1px solid var(--rule-strong);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+
+  .ppl-seg label {
+    position: relative;
+    display: flex;
+    flex: 1 1 auto;
+  }
+
+  .ppl-seg label + label {
+    border-left: 1px solid var(--rule-strong);
+  }
+
+  .ppl-seg input {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+
+  .ppl-seg span {
+    flex: 1 1 auto;
+    padding: 0.35rem 0.8rem;
+    color: var(--text);
+    font-size: 0.8125rem;
+    font-weight: 550;
+    line-height: 1.3;
+    text-align: center;
+  }
+
+  .ppl-seg input:checked + span {
+    background: var(--signal);
+    color: var(--on-signal);
+  }
+
+  .ppl-seg input:focus-visible + span {
+    outline: 2px solid var(--signal);
+    outline-offset: -4px;
+    box-shadow: inset 0 0 0 4px var(--bg);
+  }
+
+  .ppl-seg input:disabled {
+    cursor: default;
+  }
+
+  .ppl:not(.is-live) .ppl-seg input:not(:checked) + span {
+    color: var(--text-muted);
+  }
+
+  .ppl-formula {
+    margin-top: var(--space-4);
+    padding: var(--space-2) var(--space-3);
+    border-left: 3px solid var(--signal);
+    background: var(--bg);
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
+
+  .ppl-stats {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--space-2);
+    margin: var(--space-4) 0 0;
+  }
+
+  .ppl-stats div {
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-s);
+    background: var(--bg);
+  }
+
+  .ppl-stats dt {
+    color: var(--text-muted);
+    font-size: 0.75rem;
+    font-weight: 600;
+  }
+
+  .ppl-stats dd {
+    margin: 0;
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: var(--text-md);
+    font-weight: 650;
+    line-height: 1.2;
+  }
+
+  .ppl-strip-wrap {
+    margin-top: var(--space-4);
+  }
+
+  .ppl-strip-label,
+  .ppl-more {
+    color: var(--text-muted);
+    font-size: 0.75rem;
+  }
+
+  .ppl-strip {
+    display: flex;
+    gap: 2px;
+    height: 22px;
+    margin-top: var(--space-1);
+  }
+
+  .ppl-strip :global(.ppl-cell) {
+    flex-basis: 0;
+    min-width: 2px;
+    border-radius: 2px;
+    background: var(--signal);
+    forced-color-adjust: none;
+    transition: opacity 0.4s ease;
+    transition-delay: calc(min(var(--i, 0), 30) * 25ms);
+  }
+
+  .ppl.is-armed:not(.is-in) .ppl-strip :global(.ppl-cell) {
+    opacity: 0;
+  }
+
+  .ppl-more {
+    margin-top: var(--space-1);
+  }
+
+  .ppl-result {
+    margin-top: var(--space-4);
+    padding: var(--space-3) var(--space-4);
+    border: 1.5px solid var(--signal);
+    border-radius: 10px;
+    background: var(--bg);
+  }
+
+  .ppl-summary {
+    margin-top: var(--space-1);
+    color: var(--text);
+    font-size: var(--text-base);
+    font-weight: 600;
+    line-height: 1.45;
+  }
+
+  .ppl-all {
+    margin-top: var(--space-4);
+    font-size: var(--text-sm);
+  }
+
+  .ppl-all summary {
+    color: var(--text);
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .ppl-tablewrap {
+    margin-top: var(--space-2);
+    overflow-x: auto;
+  }
+
+  .ppl-all table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.8125rem;
+  }
+
+  .ppl-all th,
+  .ppl-all td {
+    padding: var(--space-1) var(--space-2);
+    border-bottom: 1px solid var(--rule);
+    text-align: left;
+    vertical-align: top;
+  }
+
+  figcaption {
+    margin-top: var(--space-4);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+
+  @container (max-width: 380px) {
+    .ppl {
+      padding: var(--space-4);
+    }
+
+    .ppl-stats dd {
+      font-size: var(--text-base);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ppl-strip :global(.ppl-cell) {
+      transition: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .ppl-seg input:checked + span {
+      outline: 2px solid CanvasText;
+      outline-offset: -3px;
+    }
+
+    .ppl-strip :global(.ppl-cell) {
+      background: CanvasText;
+    }
+  }
+</style>

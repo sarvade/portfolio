@@ -1,0 +1,255 @@
+---
+title: 'Why 200? How Spark decides how many partitions you get, in 10 minutes'
+description: 'One Spark job, 3 partition counts: 12 read tasks, 200 shuffle partitions, 5 files. The rules behind each, measured in PySpark 4.3, plus the interview answer.'
+pubDate: 2026-11-25T16:00:00Z
+draft: true
+tags:
+  - spark
+  - performance
+  - fundamentals
+  - interviews
+---
+
+import Flow from '../../components/viz/Flow.astro';
+import Callout from '../../components/viz/Callout.astro';
+import Compare from '../../components/viz/Compare.astro';
+import PartitionPlanner from '../../components/viz/PartitionPlanner.astro';
+
+Here's a question I like, because it's so often answered with a single number:
+
+> "How many partitions will this Spark job have?"
+
+The usual answers are "200" or "one per 128 MB". Both are real Spark defaults. Both are wrong as an answer, because a single job with one `GROUP BY` has **3 different partition counts**, each set by a different rule.
+
+I ran one small job in PySpark 4.3.0 and got 12, then 200, then 5. By the end of this post you'll know where each number came from, and you'll be able to predict them yourself.
+
+In this post: what a partition is, the 3 counts (read, shuffle, write) with the real formulas, 2 widgets to play with, the settings that matter, and how to answer this in an interview.
+
+## A partition, in one minute
+
+**A partition is a chunk of rows that one task works on.** One task runs on one core at a time.
+
+So the partition count is the task count, and it decides 2 things:
+
+- **How busy your cores are.** 4 cores and 2 tasks means 2 cores sit idle.
+- **How much overhead you pay.** Every task costs scheduling time, and every task that writes makes at least 1 file.
+
+If there are more tasks than cores, they run in **waves**. 12 tasks on 4 cores is 3 waves. Keep that word in mind, it comes back a lot.
+
+## The running example
+
+A table of orders: 20 million rows, 8 Parquet files, about 1.5 GB on disk. The job reads it, adds up spend per customer and writes the result:
+
+```python
+orders = spark.read.parquet("orders/")
+(orders.groupBy("customer_id")
+       .agg(F.sum("amount").alias("total"), F.count("*").alias("n"))
+       .write.parquet("customer_totals/"))
+```
+
+I ran it with `local[4]`, so Spark thinks it has 4 cores. Here's what Spark reported (I read the counts from its REST API, the same data the Spark UI shows):
+
+<Flow
+  title="One job, 3 partition counts (measured)"
+  steps={[
+    { label: 'Read orders', note: '8 files become 12 read tasks' },
+    { label: 'Shuffle by customer_id', note: '200 shuffle partitions, 208 MB', tone: 'caution' },
+    { label: 'Aggregate', note: 'AQE merges 200 into 5 tasks', tone: 'signal' },
+    { label: 'Write', note: '5 tasks write 5 files', tone: 'muted' },
+  ]}
+/>
+
+Let's take them one at a time.
+
+## Count 1: read partitions (8 files, 12 tasks)
+
+When Spark reads files, it doesn't make one task per file. It does 3 things:
+
+1. Pick a **split size**.
+2. Cut every file into pieces of at most that size.
+3. Pack the pieces into tasks, biggest first, until a task is full.
+
+The split size is the interesting part. Here's the actual formula from Spark's source (`FilePartition.maxSplitBytes`):
+
+```text
+bytesPerCore = (total file bytes + 4 MB per file) / cores
+split size   = min(maxPartitionBytes, max(openCostInBytes, bytesPerCore))
+             = min(128 MB,            max(4 MB,            bytesPerCore))
+```
+
+So 128 MB is a **ceiling**, not the answer. Spark only uses it when the table is big enough to keep every core busy at 128 MB.
+
+Worked numbers for my table. Each file is about 188 MB. Total plus open costs is about 1.5 GB, so `bytesPerCore` is about 383 MB. The minimum of 128 MB and 383 MB is 128 MB.
+
+- Each 188 MB file is cut into a 128 MB piece and a 60 MB piece. That's 16 pieces.
+- The 8 big pieces get a task each. They're full.
+- The 60 MB pieces fit 2 per task: 60 + 4 (open cost) + 60 is under 128.
+- 8 + 4 = **12 tasks**. That's exactly what Spark reported.
+
+Now the part that surprised me. Change the cluster, not the data:
+
+<PartitionPlanner
+  mode="read"
+  caption="Rules ported from Spark 4.3.0 source. The orders and tiny-files tables are the real files from my run. Checked against real Spark scan planning in 264 cases: 11 file layouts x 24 settings (details in the widget)."
+/>
+
+Pick 64 cores. Same 1.5 GB table, but now `bytesPerCore` is 24 MB, so Spark shrinks the split to 24 MB and you get 64 tasks. **On a big cluster, small tables get small splits on purpose**, so no core sits idle.
+
+### Small files: the open cost
+
+Now pick "1,000 tiny files". Each is about 3 KB. You might expect 1,000 tasks. Spark planned **32**.
+
+That's the second term in the formula. Spark pretends every file costs 4 MB to open (`spark.sql.files.openCostInBytes`), so about 32 tiny files fill a 128 MB task. When I set the open cost to 0, the same files packed into just 5 tasks.
+
+So Spark protects you from 1,000 tasks. It can't protect you from opening 1,000 files, though. That cost is real, and it's why compaction matters.
+
+<Callout label="Easy to miss">
+The split size is planned from **file bytes**, not the bytes you read. My job only read 2 of the 5 columns, and it still got 12 tasks planned from the full 1.5 GB.
+</Callout>
+
+## Count 2: shuffle partitions (200, then 5)
+
+A `GROUP BY` needs all rows for a customer in the same task. So Spark **shuffles**: every read task splits its rows by `hash(customer_id)` into N buckets, and each bucket becomes one task on the other side.
+
+N is `spark.sql.shuffle.partitions`. Its default is **200**, a fixed number that doesn't look at your data at all.
+
+My shuffle was 208 MB. With adaptive query execution (AQE) turned off, that's 200 tasks of about 1 MB each, 50 waves on 4 cores, and 200 output files of about 200 KB.
+
+With AQE on (the default since Spark 3.2), Spark waits until the shuffle is written, looks at the real size of every bucket, and **merges neighbouring small buckets** up to a target size. The final plan shows it:
+
+```text
+AdaptiveSparkPlan isFinalPlan=true
++- == Final Plan ==
+   ResultQueryStage 1
+   +- *(2) HashAggregate(keys=[customer_id#145L], ...)
+      +- AQEShuffleRead coalesced
+         +- ShuffleQueryStage 0
+            +- Exchange hashpartitioning(customer_id#145L, 200), ...
+```
+
+`AQEShuffleRead coalesced` is the merge. 200 buckets became 5 tasks.
+
+### The target is not 64 MB
+
+A common claim is that AQE merges to `advisoryPartitionSizeInBytes`, which is 64 MB. That's only part of the rule. By default (`coalescePartitions.parallelismFirst=true`), the target is:
+
+```text
+target = max(1 MB, min(64 MB, shuffle bytes / cores))
+       = max(1 MB, min(64 MB, 208 MB / 4))
+       = 52 MB
+```
+
+The "/ cores" part means **AQE first tries to keep every core busy**, and only then cares about 64 MB. At 52 MB, my 200 buckets packed into 4 tasks of about 52 MB plus 1 small leftover task. That's the 5.
+
+With `parallelismFirst=false`, the target is the plain 64 MB, and Spark ran 4 tasks. Spark's own docs recommend `false` on a busy cluster, so you don't flood it with small tasks.
+
+(A small aside: the docs say `parallelismFirst=true` ignores the 64 MB setting. The 4.3.0 code still uses it as a cap, as in the formula above. I went with the code.)
+
+Try it, including the 50 GB case:
+
+<PartitionPlanner
+  mode="shuffle"
+  caption="Rules ported from Spark 4.3.0 source (CoalesceShufflePartitions and ShufflePartitionsUtil), checked against Spark's own unit test cases and my runs. It spreads the shuffle evenly over partitions, so on real, uneven data it can be 1 task off near a boundary: for a 189 MB shuffle on 2 cores, Spark ran 4 tasks where the even model says 3."
+/>
+
+Look at 50 GB with 200 partitions. Every bucket is about 256 MB, already above the target, so **AQE does nothing**. This is the big one: **AQE's coalescing only merges small partitions. It never splits big ones.** AQE splits in exactly 2 places: skewed joins (I covered those in [the data skew post](../spark-data-skew-explained/)) and the `REBALANCE` hint, which we'll get to.
+
+So for big shuffles, the fix is a higher starting number. Set `spark.sql.shuffle.partitions` to 2000 and AQE can merge down when the data is small. You can't go the other way.
+
+Did merging help my tiny job? Yes, a bit:
+
+<Compare
+  title="GROUP BY and write, median of 3 runs"
+  rows={[
+    { label: 'AQE off: 200 tasks, 200 files', value: 19.1, display: '19.1 s', tone: 'before' },
+    { label: 'AQE on: 5 tasks, 5 files', value: 14.4, display: '14.4 s', tone: 'after' },
+  ]}
+  caption="Measured: PySpark 4.3.0, local[4] on a 2 vCPU sandbox. The first AQE-off run took 29.5 s, probably JVM warmup; the other 2 took 19.1 s and 18.8 s. Single machine, so read the direction, not the size."
+/>
+
+## Count 3: output files (5, or 360)
+
+The write is the easy rule: **every task writes at least 1 file** for each output folder it has rows for.
+
+So my 5 merged tasks wrote 5 files. With AQE off, 200 tasks wrote 200 files. Nobody asked for 200 files. The shuffle setting picked it.
+
+It gets worse with `partitionBy`. I wrote the orders table partitioned by `day` (30 days) straight after reading it. Every one of the 12 read tasks had rows for every day:
+
+<Compare
+  title="Files written with partitionBy('day')"
+  rows={[
+    { label: 'Straight from the read (12 tasks x 30 days)', value: 360, display: '360 files', tone: 'before' },
+    { label: 'repartition("day") first', value: 30, display: '30 files', tone: 'after' },
+  ]}
+  caption="Measured: PySpark 4.3.0, local[4], 20 million orders, 30 days."
+/>
+
+`repartition("day")` sends each day to one task, so each day gets one file. The catch: one task per day. If one day is 10x bigger, that task is 10x slower and its file is 10x bigger. 2 tools help there: `spark.sql.files.maxRecordsPerFile` caps the rows per file, and the `REBALANCE` hint in Spark SQL lets AQE split oversized partitions before the write.
+
+## The settings that matter
+
+**Read tasks**
+
+- `spark.sql.files.maxPartitionBytes` (default 128 MB): the ceiling on the split size. Small tables on many cores get smaller splits.
+- `spark.sql.files.openCostInBytes` (default 4 MB): the pretend cost of opening a file. It packs small files together.
+
+**Shuffle tasks**
+
+- `spark.sql.shuffle.partitions` (default 200): the starting number of buckets, unless AQE's `initialPartitionNum` is set. AQE can only go down from here.
+- `spark.sql.adaptive.advisoryPartitionSizeInBytes` (default 64 MB): the ceiling on the merge target.
+- `spark.sql.adaptive.coalescePartitions.parallelismFirst` (default true): divide by cores first, so the target is often below 64 MB.
+
+**Output files**
+
+- `spark.sql.files.maxRecordsPerFile` (default 0, no limit): caps rows per file. It doesn't merge small files.
+
+My rule of thumb (opinion, not a Spark rule): aim for tasks in the tens to low hundreds of MB, and at least 2 to 3 tasks per core so a slow task doesn't leave the rest idle. The 2 to 3 per core part is from Spark's own tuning guide.
+
+## In the interview
+
+**How it's asked.** "How do you decide the number of partitions in Spark?" Or the practical version: "This job writes 200 tiny files every hour. Why, and how do you fix it?"
+
+**What a strong answer covers:**
+
+1. Say there are 3 counts: read, shuffle and write, each with its own rule.
+2. Read: split size is `min(maxPartitionBytes, max(openCost, (bytes + openCost per file) / cores))`, and small files are packed using the open cost.
+3. Shuffle: `spark.sql.shuffle.partitions` (200) is the starting point. AQE merges small partitions after the shuffle, toward `min(64 MB, bytes / cores)` by default.
+4. AQE coalescing merges but doesn't split (only skew joins and `REBALANCE` split), so set the starting number high for big data.
+5. Write: one file per task per output folder. Control files with `repartition`, `REBALANCE`, `maxRecordsPerFile` and compaction.
+6. Size by data, not by habit: tasks in the tens to hundreds of MB, 2 to 3 tasks per core.
+
+**Likely follow-ups:**
+
+- "`repartition` or `coalesce`?" `repartition(n)` does a full shuffle and gives roughly even partitions. `coalesce(n)` merges existing partitions without a shuffle, so it's cheap but can be uneven, and it can lower the parallelism of the work before it.
+- "Is 200 a bad default?" It's fine for small data with AQE on, because AQE merges down. For a 50 GB shuffle it's too low: 256 MB per task and nothing merges.
+- "Why not make partitions huge?" Fewer tasks means fewer waves and less overhead, but each task needs more memory, spills more, and one slow task holds up the stage.
+
+## Cheat sheet
+
+<Callout label="Screenshot this">
+- 1 partition = 1 task = 1 core at a time. More tasks than cores run in waves.
+- Read split = `min(128 MB, max(4 MB, (file bytes + 4 MB per file) / cores))`. 128 MB is a ceiling.
+- Many tiny files are packed about 32 per task by the 4 MB open cost. You still pay to open each one.
+- Shuffle starts at `spark.sql.shuffle.partitions` = 200, whatever the data size.
+- AQE merges toward `min(64 MB, shuffle bytes / cores)`. Coalescing never splits big partitions.
+- Big shuffle? Raise shuffle partitions and let AQE merge down.
+- Files written = tasks x output folders they touch. `repartition` by the `partitionBy` column before writing.
+- Check `AQEShuffleRead coalesced` in the final plan to see AQE at work.
+</Callout>
+
+## How I tested this
+
+Everything marked measured ran in this session: PySpark 4.3.0 from pip, OpenJDK 21.0.13.1, Python 3.13.18, `local[4]` with 3 GB of driver memory on a 2 vCPU sandbox.
+
+1. **Data.** 20 million generated orders (random customer, amount and day, plus a 64 character hash column to make the files big), written as 8 Parquet files of 1,574,521,926 bytes in total. And 1,000 tiny Parquet files of about 3 KB each.
+2. **Read tasks.** `df.rdd.getNumPartitions()` for each table and setting. To check the formula more widely, I created 11 layouts of sparse placeholder files with fixed sizes (1 to 1,000 files, 3 KB to 1,000 MB each). For each, I tried 24 settings: 2 to 200 cores (through `spark.sql.leafNodeDefaultParallelism`, which is what "cores" means in the read formula), maxPartitionBytes of 64, 128 and 256 MB, and an open cost of 4 MB or 0. Spark planned each scan with an explicit schema. The read widget's logic matched Spark in all 264 cases.
+3. **Shuffle tasks and files.** The `GROUP BY` above, written to Parquet with AQE off, on, and on with `parallelismFirst=false`. Task counts and shuffle bytes came from the Spark UI REST API, file counts from the output folders. Timing was 3 rounds, alternating settings.
+4. **Merging on other cluster sizes.** The same data with `spark.default.parallelism` at 2, 4, 16 and 64 and 3 queries. The shuffle widget's even-size model matched Spark in 20 of those 24 runs. The other 4 were 1 task off, all on the same uneven 189 MB shuffle at 2 and 4 cores.
+5. **The merge rule itself** was also checked against the expected results in Spark 4.3.0's `ShufflePartitionsUtilSuite`.
+
+## References
+
+- Spark source at v4.3.0: [FilePartition.scala](https://github.com/apache/spark/blob/v4.3.0/sql/core/src/main/scala/org/apache/spark/sql/execution/datasources/FilePartition.scala) (split size and packing), [CoalesceShufflePartitions.scala](https://github.com/apache/spark/blob/v4.3.0/sql/core/src/main/scala/org/apache/spark/sql/execution/adaptive/CoalesceShufflePartitions.scala) and [ShufflePartitionsUtil.scala](https://github.com/apache/spark/blob/v4.3.0/sql/core/src/main/scala/org/apache/spark/sql/execution/adaptive/ShufflePartitionsUtil.scala) (AQE merging)
+- Spark docs: [Performance tuning for Spark SQL](https://spark.apache.org/docs/latest/sql-performance-tuning.html) (file settings, AQE coalescing, partitioning hints)
+- Spark docs: [Tuning Spark, level of parallelism](https://spark.apache.org/docs/latest/tuning.html#level-of-parallelism) (2 to 3 tasks per core)
+- Spark docs: [Configuration](https://spark.apache.org/docs/latest/configuration.html) (`spark.default.parallelism`)
