@@ -1,0 +1,286 @@
+---
+title: 'Why did revenue go up 25% after one join? Fact table grain, explained in 9 minutes'
+description: 'One join to a shipments table added 25% to revenue. What grain is, why joins at different grains double count, the fix, and how to explain it in an interview.'
+pubDate: 2026-12-02T16:00:00Z
+draft: true
+tags:
+  - data-modeling
+  - sql
+  - fundamentals
+  - interviews
+---
+
+import Flow from '../../components/viz/Flow.astro';
+import Matrix from '../../components/viz/Matrix.astro';
+import Callout from '../../components/viz/Callout.astro';
+import Schema from '../../components/viz/Schema.astro';
+import Compare from '../../components/viz/Compare.astro';
+import JoinFanout from '../../components/viz/JoinFanout.astro';
+
+Here's a bug I like, because the query looks completely innocent:
+
+```sql
+SELECT SUM(l.amount) AS revenue
+FROM order_lines l
+JOIN shipments s USING (order_id);
+```
+
+Someone wanted revenue next to shipping data, so they joined the 2 tables on `order_id`. No error, no warning. The number just went up.
+
+I rebuilt this in DuckDB with 100,000 synthetic orders. Only about 1 order in 5 shipped in more than one package, and revenue still came out **25% too high**.
+
+The fix isn't a clever join. It's one word you should be able to explain in any data modeling interview: **grain**.
+
+In this post: facts and dimensions in plain words, what grain means, the 2 joins that break it (with a widget to break them yourself), the fix, the proof at scale, and how to answer this in an interview.
+
+## Facts and dimensions, in one minute
+
+A data warehouse built the "star schema" way has 2 kinds of tables.
+
+A **fact table** records something that happened, with numbers attached. An order line with an amount. A package with a weight.
+
+A **dimension table** describes the things involved. Customers, products, dates. Facts point at them with keys.
+
+Draw the fact in the middle and the dimensions around it, and you get the star. Here's the running example for this post, a small online shop:
+
+<Matrix
+  title="The shop's warehouse"
+  columns={['Table', 'Kind', 'One row is']}
+  rows={[
+    ['fct_order_lines', 'Fact', 'One product line on one order'],
+    ['fct_shipments', 'Fact', 'One package shipped for one order'],
+    ['orders', 'Header', 'One order, with its shipping fee'],
+    ['dim_customer', 'Dimension', 'One customer'],
+    ['dim_product', 'Dimension', 'One product'],
+  ]}
+  chips={{ Fact: 'signal', Header: 'caution', Dimension: 'muted' }}
+  caption="The right-hand column is the grain of each table. In the queries below I drop the fct_ prefix to keep the SQL short."
+/>
+
+That right-hand column is the whole post.
+
+## Grain: what one row means
+
+Ralph Kimball put it in one line: ["Declaring the grain means saying *exactly* what a fact table record represents."](https://www.kimballgroup.com/2003/03/declaring-the-grain/)
+
+So the grain of `order_lines` is "one row per product line per order". Its key is `(order_id, line_no)`.
+
+The grain of `shipments` is "one row per package". Its key is `package_id`.
+
+Both tables have an `order_id` column. Neither table is "one row per order". That mismatch is where the trouble starts.
+
+Grain isn't something you discover after the fact. In Kimball's [4-step design process](https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/four-4-step-design-process/) it's step 2, before you pick a single column:
+
+<Flow
+  title="Kimball's 4 steps for a dimensional design"
+  steps={[
+    { label: 'Select the business process', note: 'Taking orders. Shipping them.' },
+    { label: 'Declare the grain', note: 'One row per order line', tone: 'signal' },
+    { label: 'Identify the dimensions', note: 'Customer, product, date' },
+    { label: 'Identify the facts', note: 'amount, quantity' },
+  ]}
+/>
+
+The same 2003 article warns against doing it backwards: listing your dimensions and calling that the grain.
+
+## The tiny dataset
+
+To see the bug with your own eyes, shrink it. 2 orders:
+
+- **Order 1001**: a book ($20), a mug ($15) and a poster ($5). Shipping fee $10. It ships in 2 packages, PKG-A and PKG-B.
+- **Order 1002**: a lamp ($30). Shipping fee $5. One package, PKG-C.
+
+True revenue is $70. True shipping is $15. There are 3 packages.
+
+Hold on to those 3 numbers.
+
+## Join 1: a header fact on line rows
+
+First, someone wants revenue and shipping in one query. The fee lives on `orders`, one row per order, so they join it to the lines:
+
+```sql
+SELECT SUM(l.amount) AS revenue, SUM(o.shipping_fee) AS shipping
+FROM order_lines l
+JOIN orders o USING (order_id);
+```
+
+Revenue is right: $70. Shipping says **$35**.
+
+Order 1001 has 3 lines, so its $10 fee now sits on 3 rows. `SUM` adds it 3 times. Order 1002 has 1 line, so its fee is fine. That's why this bug hides: orders with one line come out right.
+
+This is a measure stored at a coarser grain (the order) being dragged down to a finer one (the line). The row count doesn't change, so a "did my row count change?" check won't catch it.
+
+## Join 2: a fact on another fact
+
+Now someone wants revenue next to package counts. They join the 2 fact tables on `order_id`, like the query at the top.
+
+Order 1001 has 3 lines and 2 packages. The join pairs every line with every package: 3 x 2 = 6 rows. Order 1002 gives 1 x 1 = 1 row.
+
+7 rows. Revenue **$110**. Packages **7**. Every number is wrong except the ones for order 1002.
+
+The result's grain is now "one row per order line per package", which matches nothing anybody asked for.
+
+<Schema
+  title="2 facts that only share order_id"
+  tables={[
+    {
+      name: 'order_lines',
+      note: 'one row per order line',
+      columns: [
+        { name: 'order_id', type: 'int', key: 'pk' },
+        { name: 'line_no', type: 'int', key: 'pk' },
+        { name: 'product', type: 'varchar' },
+        { name: 'amount', type: 'decimal' },
+      ],
+    },
+    {
+      name: 'shipments',
+      note: 'one row per package',
+      columns: [
+        { name: 'package_id', type: 'varchar', key: 'pk' },
+        { name: 'order_id', type: 'int', key: 'fk' },
+      ],
+    },
+  ]}
+  relation={{ label: 'order_id', cardinality: 'many to many' }}
+  caption="Joining these on order_id pairs every line of an order with every package of that order."
+/>
+
+Here's the whole thing as a widget. Switch between the queries and watch the highlighted copies:
+
+<JoinFanout caption="Every total in this widget matches DuckDB 2.0.1 on the same 2 orders. The join logic was also checked against DuckDB on 300 random datasets (4,200 totals, 0 mismatches)." />
+
+## The fixes
+
+**For the header fact: allocate it, or keep it at its own grain.** Kimball's advice for header and line data is to ["allocate the header facts down to the line level based on rules provided by the business"](https://www.kimballgroup.com/wp-content/uploads/2013/08/2013.09-Kimball-Dimensional-Modeling-Techniques11.pdf). Split the $10 by each line's share of the order: $5, $3.75 and $1.25. They add back up to $10.
+
+The allocation rule is a business decision, not a technical one. By amount, by weight, evenly. Ask finance, then write it down.
+
+**For 2 facts: drill across.** Summarize each fact to a shared grain first, then join the summaries. The same [Kimball techniques guide](https://www.kimballgroup.com/wp-content/uploads/2013/08/2013.09-Kimball-Dimensional-Modeling-Techniques11.pdf) is blunt about the alternative, in a section called "Multipass SQL to Avoid Fact-to-Fact Table Joins": "A BI application must never issue SQL that joins two fact tables together across the fact table's foreign keys."
+
+```sql
+WITH r AS (SELECT order_id, SUM(amount) AS revenue
+           FROM order_lines GROUP BY order_id),
+     p AS (SELECT order_id, COUNT(*) AS packages
+           FROM shipments GROUP BY order_id)
+SELECT SUM(revenue), SUM(packages)
+FROM r JOIN p USING (order_id);
+```
+
+Now both sides are "one row per order", the join is one to one, and you get $70 and 3 packages.
+
+One gotcha: an inner join drops orders that have lines but no packages yet (and packages with no lines). If you want every order, use a `FULL OUTER JOIN` and `COALESCE` the gaps to 0.
+
+<Callout label="The rule">
+  Before every join, say the grain of both sides out loud. If they don't match, aggregate the finer side to the
+  coarser grain first.
+</Callout>
+
+## The proof at scale
+
+2 orders are easy to reason about. Does it matter on real volumes? I generated a bigger shop in DuckDB and ran the same queries.
+
+The data: 100,000 orders over 28 days, 1 to 5 lines each (299,843 lines), and 1 to 3 packages each (125,046 packages). 80,025 orders shipped in 1 package, 14,904 in 2 and 5,071 in 3. Everything is generated from a hash of the order id, so every run on the same DuckDB version gives the same rows.
+
+<Compare
+  title="Revenue, true vs after joining 2 facts"
+  rows={[
+    { label: 'SUM(amount) from order_lines', value: 15732377, display: '$15,732,377', tone: 'after' },
+    { label: 'Same SUM after JOIN shipments: 25.0% too high', value: 19670745, display: '$19,670,745', tone: 'before' },
+  ]}
+  caption="Measured: DuckDB 2.0.1, Python 3.13.18, x86_64, synthetic data. The drill-across query returned $15,732,377 and 125,046 packages, both exact."
+/>
+
+Why 25%? In this data the number of lines and the number of packages are independent, so each line gets copied once per package of its order, 1.25 times on average (125,046 packages / 100,000 orders). In your data the inflation is whatever your fan-out is. That's the scary part: it isn't a fixed bug, it drifts as shipping behavior changes.
+
+The header fact was worse. Joining `orders` to the lines turned $749,707 of shipping into **$2,248,659**, 3.0 times the truth, because orders averaged about 3 lines.
+
+The query plan shows the fan-out if you look for it. Here is the join node from DuckDB's `EXPLAIN ANALYZE`, trimmed and redrawn as a plain tree:
+
+```text
+Hash Join   INNER   order_id = order_id   374,951 rows
+├── Table Scan  order_lines   299,843 rows
+└── Table Scan  shipments     125,046 rows
+```
+
+If a join returns more rows than its larger input, something fanned out. In `EXPLAIN ANALYZE` output, that's a 10-second check.
+
+The test that catches it in a pipeline is even simpler. Check that the result is still unique on its declared grain:
+
+```sql
+SELECT order_id, line_no, COUNT(*)
+FROM joined_result
+GROUP BY order_id, line_no
+HAVING COUNT(*) > 1;   -- should return nothing
+```
+
+On the bad join it returned 60,006 duplicated keys. On `order_lines` alone it returned 0.
+
+## Bonus: not every number can be summed
+
+Grain has a sibling that interviewers love: **additivity**. Kimball's [facts guide](https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/additive-semi-additive-non-additive-fact/) splits measures into 3 kinds:
+
+<Matrix
+  title="Can I SUM this?"
+  columns={['Kind', 'Sum across', 'Example']}
+  rows={[
+    ['Additive', 'Every dimension', 'Order line amount'],
+    ['Semi-additive', 'Some dimensions, not time', 'Account balance: add across accounts, not across days'],
+    ['Non-additive', 'Nothing', 'Ratios, like average order value'],
+  ]}
+  chips={{ Additive: 'signal', 'Semi-additive': 'caution', 'Non-additive': 'muted' }}
+  caption="Based on the Kimball Group's additive, semi-additive and non-additive facts technique. For ratios, store the additive parts (revenue, order count) and divide at the end."
+/>
+
+Distinct counts behave like non-additive measures too. In the same synthetic shop, adding up the daily distinct customers for Nov 2 to Nov 8 gave **17,880**. The real number of distinct customers that week was **13,990**. Anyone who ordered on more than one day got counted more than once.
+
+## In the interview
+
+**How it's usually asked**
+
+- "What is the grain of a fact table, and why does it matter?"
+- "Design the data model for an online store." (The grain question is hiding inside.)
+- "Revenue went up 25% after someone added shipping data to the dashboard. What happened?"
+
+**What a strong answer covers**
+
+1. A definition in one sentence: the grain says what one row means, and every fact and dimension has to be true to it.
+2. Declaring it early: business process first, then grain, then dimensions and facts.
+3. The fan-out: joining a table at a finer grain (or a fact to another fact) repeats rows, and `SUM` counts the copies.
+4. The fix: aggregate to a shared grain, then join (drill across). Allocate header-level facts if the business wants them on lines.
+5. How you'd catch it: a uniqueness test on the grain key, row counts before and after each join, and reconciling each measure's total against the table it lives in.
+
+**Likely follow-ups**
+
+- "Where would you store the shipping fee?" On an order-level fact, or allocated to lines with a rule finance signs off on.
+- "Why not one big flat table?" A wide table still has a grain. If it's one row per line, order-level numbers still repeat on it. (My opinion: wide tables are fine to serve, as long as the grain is written down and tested.)
+- "Can a dimension join fan out too?" Yes. Join a Type 2 dimension on the customer's natural key without a date condition, and each fact row matches every version of that customer. [The SCD Type 2 post](../scd-type-2-four-bugs/) shows 2 close cousins: a customer with 2 "current" rows, and a `BETWEEN` join that matches 2 versions on the day of a change.
+- "What are the types of fact tables?" Kimball's guide describes 3 basic ones: transaction (one row per event), periodic snapshot (one row per account, or other thing, per period, like a daily balance) and accumulating snapshot (one row per process instance, updated as it hits each milestone).
+
+## Cheat sheet
+
+<Matrix
+  title="Grain on one screen"
+  columns={['Situation', 'What goes wrong', 'Do this']}
+  rows={[
+    ['Order fee joined to lines', 'Fee repeats once per line', 'Allocate it, or sum it at order grain'],
+    ['Fact joined to fact', 'Rows multiply per key', 'Aggregate each to a shared grain, then join'],
+    ['Type 2 dim, no date filter', 'Each version matches', 'Join on the version valid at the event time'],
+    ['Daily distinct counts summed', 'Repeat visitors counted again', 'Recount distinct at the grain you report'],
+    ['Any join', 'Silent fan-out', 'Test the grain key, reconcile totals with the source table'],
+  ]}
+/>
+
+## What I learned from running it
+
+The surprise was how steady the error was. Revenue came out between 22.9% and 28.7% too high on each of the 28 days. No spikes, no zeros, just a steady overcount. A wrong number that looks like a plausible trend is much harder to spot than a wrong number that looks broken.
+
+The plan and the grain test both caught it straight away. The total alone never would have. And for the header join, neither check helps: only reconciling `SUM(shipping_fee)` against the `orders` table catches it.
+
+## References
+
+- Ralph Kimball, [Declaring the Grain](https://www.kimballgroup.com/2003/03/declaring-the-grain/), Kimball Group, 2003.
+- Kimball Group, [Kimball Dimensional Modeling Techniques](https://www.kimballgroup.com/wp-content/uploads/2013/08/2013.09-Kimball-Dimensional-Modeling-Techniques11.pdf) (PDF): grain, header/line fact tables, allocated facts, drilling across, the 3 fact table types, and "Multipass SQL to Avoid Fact-to-Fact Table Joins".
+- Kimball Group, [Four-Step Dimensional Design Process](https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/four-4-step-design-process/).
+- Kimball Group, [Additive, Semi-Additive, and Non-Additive Facts](https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/additive-semi-additive-non-additive-fact/).
+- Experiment: DuckDB 2.0.1 on Python 3.13.18 (x86_64), synthetic data generated in the session. Numbers labeled "measured" come from that run.
