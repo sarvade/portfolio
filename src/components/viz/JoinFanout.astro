@@ -1,0 +1,523 @@
+---
+/*
+  Interactive: what does a join do to row counts and totals when the tables
+  sit at different grains? Pick a query over the post's 2 orders, 4 order
+  lines and 3 packages. The result table shows every row the query returns,
+  with repeated measure values highlighted, and the totals compare what SUM()
+  returns with the true number.
+
+  Rules live in join-fanout.ts and are shared with the server render, so
+  without JavaScript this shows the default query as a complete table.
+*/
+import { DEFAULT_MODE, MODES, MODE_LABEL, view } from './join-fanout';
+
+interface Props {
+  /** Prefix for input names, so two widgets on one page stay independent. */
+  id?: string;
+  title?: string;
+  caption?: string;
+  mode?: (typeof MODES)[number];
+}
+
+const { id = 'jfo', title = 'What did this join do to my totals?', caption, mode = DEFAULT_MODE } = Astro.props;
+const v = view(mode);
+const fmt = (money: boolean, n: number) => {
+  const r = Math.round(n * 100) / 100;
+  return money ? (Number.isInteger(r) ? `$${r}` : `$${r.toFixed(2)}`) : String(r);
+};
+---
+
+<figure class="jfo" data-jfo data-prefix={id}>
+  <p class="jfo-head">
+    <span class="jfo-kicker">Interactive</span>
+    <span class="jfo-title">{title}</span>
+  </p>
+  <p class="jfo-hint">
+    2 orders, 4 order lines, 3 packages. Order 1001 has a $10 shipping fee and ships in 2 packages. Pick a query and
+    watch the row count and the totals.
+  </p>
+
+  <fieldset class="jfo-field">
+    <legend class="jfo-label">Query</legend>
+    <div class="jfo-seg">
+      {
+        MODES.map((m) => (
+          <label>
+            <input type="radio" name={`${id}-mode`} value={m} checked={m === mode} disabled />
+            <span>{MODE_LABEL[m]}</span>
+          </label>
+        ))
+      }
+    </div>
+  </fieldset>
+
+  <pre class="jfo-sql"><code data-sql>{v.sql}</code></pre>
+
+  <p class="jfo-grain">Grain of the result: <strong data-grain>{v.grain}</strong></p>
+
+  <div class="jfo-scroll" tabindex="0" role="region" aria-label="Query result">
+    <table class="jfo-table" data-table>
+      <caption class="jfo-vh">Rows returned by the query</caption>
+      <thead>
+        <tr data-head>
+          {v.columns.map((c, i) => <th scope="col" class:list={{ 'jfo-num': v.numeric[i] }}>{c}</th>)}
+        </tr>
+      </thead>
+      <tbody data-body>
+        {
+          v.rows.map((r, k) => (
+            <tr class="jfo-row" style={`--r: ${k}`}>
+              {r.map((c) => (
+                <td class:list={['jfo-mono', { 'jfo-num': c.num, 'is-repeat': c.repeated }]}>
+                  {c.text}
+                  {c.repeated && <span class="jfo-tag">copy</span>}
+                </td>
+              ))}
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
+
+  <ul class="jfo-totals" data-totals>
+    {
+      v.totals.map((t) => {
+        const ok = Math.abs(t.got - t.truth) < 1e-9;
+        return (
+          <li class:list={['jfo-total', ok ? 'is-ok' : 'is-bad']}>
+            <span class="jfo-total-label">{t.label}</span>
+            <span class="jfo-total-got">{fmt(t.money, t.got)}</span>
+            <span class="jfo-total-truth">{ok ? 'correct' : `should be ${fmt(t.money, t.truth)}`}</span>
+          </li>
+        );
+      })
+    }
+  </ul>
+
+  <div class="jfo-result">
+    <p class="jfo-result-label">Result</p>
+    <p class="jfo-summary" data-summary aria-live="polite">{v.summary}</p>
+  </div>
+
+  {caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<script>
+  import { view, type Mode } from './join-fanout';
+
+  const fmt = (money: boolean, n: number) => {
+    const r = Math.round(n * 100) / 100;
+    return money ? (Number.isInteger(r) ? `$${r}` : `$${r.toFixed(2)}`) : String(r);
+  };
+  const el = (tag: string, cls?: string, text?: string) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  };
+
+  for (const root of document.querySelectorAll<HTMLElement>('[data-jfo]')) {
+    const prefix = root.dataset.prefix ?? 'jfo';
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const q = <T extends HTMLElement>(s: string) => root.querySelector<T>(s);
+    const head = q('[data-head]');
+    const body = q('[data-body]');
+    const totals = q('[data-totals]');
+
+    const update = () => {
+      const mode = (root.querySelector<HTMLInputElement>(`input[name="${prefix}-mode"]:checked`)?.value ??
+        'fact2fact') as Mode;
+      const v = view(mode);
+      q('[data-sql]')!.textContent = v.sql;
+      q('[data-grain]')!.textContent = v.grain;
+      q('[data-summary]')!.textContent = v.summary;
+
+      head!.replaceChildren(
+        ...v.columns.map((c, i) => {
+          const th = el('th', v.numeric[i] ? 'jfo-num' : undefined, c);
+          th.setAttribute('scope', 'col');
+          return th;
+        }),
+      );
+      body!.replaceChildren(
+        ...v.rows.map((r, k) => {
+          const tr = el('tr', 'jfo-row');
+          tr.style.setProperty('--r', String(k));
+          for (const c of r) {
+            const td = el('td', ['jfo-mono', c.num ? 'jfo-num' : '', c.repeated ? 'is-repeat' : ''].join(' ').trim(), c.text);
+            if (c.repeated) td.append(el('span', 'jfo-tag', 'copy'));
+            tr.append(td);
+          }
+          return tr;
+        }),
+      );
+      totals!.replaceChildren(
+        ...v.totals.map((t) => {
+          const ok = Math.abs(t.got - t.truth) < 1e-9;
+          const li = el('li', `jfo-total ${ok ? 'is-ok' : 'is-bad'}`);
+          li.append(
+            el('span', 'jfo-total-label', t.label),
+            el('span', 'jfo-total-got', fmt(t.money, t.got)),
+            el('span', 'jfo-total-truth', ok ? 'correct' : `should be ${fmt(t.money, t.truth)}`),
+          );
+          return li;
+        }),
+      );
+    };
+
+    for (const input of root.querySelectorAll<HTMLInputElement>('input[type="radio"]')) {
+      input.disabled = false;
+      input.addEventListener('change', update);
+    }
+    root.classList.add('is-live');
+
+    // The first time the widget scrolls into view, the result rows appear one after another.
+    if (!reduce.matches && 'IntersectionObserver' in window) {
+      root.classList.add('is-armed');
+      const io = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((e) => e.isIntersecting)) {
+            root.classList.add('is-in-view');
+            io.disconnect();
+          }
+        },
+        { threshold: 0.2 },
+      );
+      io.observe(root);
+    }
+  }
+</script>
+
+<style>
+  .jfo {
+    container-type: inline-size;
+    margin-block: var(--space-6);
+    padding: var(--space-5);
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-m);
+    background-color: var(--surface);
+    background-image:
+      linear-gradient(var(--grid) 1px, transparent 1px),
+      linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+    background-size: 24px 24px;
+  }
+
+  .jfo code,
+  .jfo-mono {
+    font-family: var(--font-mono);
+  }
+
+  .jfo-vh {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .jfo-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--space-1) var(--space-3);
+  }
+
+  .jfo-kicker,
+  .jfo-result-label {
+    color: var(--signal);
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .jfo-title {
+    color: var(--text);
+    font-size: var(--text-md);
+    font-weight: 650;
+    line-height: 1.25;
+  }
+
+  .jfo-hint {
+    margin-top: var(--space-2);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+
+  .jfo-field {
+    display: grid;
+    gap: var(--space-1);
+    min-width: 0;
+    margin: var(--space-4) 0 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .jfo-label {
+    float: left;
+    padding: 0;
+    color: var(--text);
+    font-size: var(--text-sm);
+    font-weight: 650;
+    line-height: 1.3;
+  }
+
+  .jfo-seg {
+    display: inline-flex;
+    flex-wrap: wrap;
+    justify-self: start;
+    max-width: 100%;
+    border: 1px solid var(--rule-strong);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+
+  .jfo-seg label {
+    position: relative;
+    display: flex;
+    flex: 1 1 auto;
+  }
+
+  .jfo-seg label + label {
+    border-left: 1px solid var(--rule-strong);
+  }
+
+  .jfo-seg input {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+
+  .jfo-seg span {
+    flex: 1 1 auto;
+    padding: 0.35rem 0.8rem;
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    font-weight: 550;
+    line-height: 1.3;
+    text-align: center;
+    white-space: nowrap;
+  }
+
+  .jfo-seg input:checked + span {
+    background: var(--signal);
+    color: var(--on-signal);
+  }
+
+  .jfo-seg input:focus-visible + span {
+    outline: 2px solid var(--signal);
+    outline-offset: -4px;
+    box-shadow: inset 0 0 0 4px var(--bg);
+  }
+
+  .jfo-seg input:disabled {
+    cursor: default;
+  }
+
+  .jfo:not(.is-live) .jfo-seg input:not(:checked) + span {
+    color: var(--text-muted);
+  }
+
+  .jfo-sql {
+    margin: var(--space-4) 0 0;
+    padding: var(--space-2) var(--space-3);
+    border: 0;
+    border-radius: var(--radius-s);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 0.75rem;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .jfo-grain {
+    margin-top: var(--space-3);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+
+  .jfo-grain strong {
+    color: var(--text);
+  }
+
+  .jfo-scroll {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .jfo-table {
+    width: 100%;
+    margin-top: var(--space-3);
+    border-collapse: separate;
+    border-spacing: 0 3px;
+    font-size: 0.8125rem;
+  }
+
+  .jfo-table th,
+  .jfo-table td {
+    padding: 0.4rem var(--space-2);
+    text-align: left;
+    vertical-align: middle;
+  }
+
+  .jfo-table thead th {
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 0.6875rem;
+    font-weight: 600;
+  }
+
+  .jfo-table .jfo-num {
+    text-align: right;
+  }
+
+  .jfo-row td {
+    background: var(--bg);
+    color: var(--text);
+    transition:
+      opacity 0.4s ease,
+      transform 0.4s ease;
+    transition-delay: calc(var(--r, 0) * 60ms);
+  }
+
+  .jfo-row td:first-child {
+    border-radius: 6px 0 0 6px;
+  }
+
+  .jfo-row td:last-child {
+    border-radius: 0 6px 6px 0;
+  }
+
+  .jfo-row td.is-repeat {
+    background: var(--surface-2);
+    color: var(--caution);
+    font-weight: 700;
+    box-shadow: inset 0 0 0 1.5px var(--caution);
+  }
+
+  .jfo.is-armed:not(.is-in-view) .jfo-row td {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+
+  .jfo-tag {
+    display: block;
+    font-size: 0.625rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+
+  .jfo-totals {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+    gap: var(--space-2);
+    margin: var(--space-4) 0 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .jfo-total {
+    display: grid;
+    gap: 2px;
+    padding: var(--space-2) var(--space-3);
+    border: 1.5px solid var(--rule-strong);
+    border-radius: 8px;
+    background: var(--bg);
+  }
+
+  .jfo-total.is-bad {
+    border-color: var(--caution);
+  }
+
+  .jfo-total-label {
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 0.6875rem;
+    font-weight: 600;
+  }
+
+  .jfo-total-got {
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: var(--text-md);
+    font-weight: 700;
+  }
+
+  .jfo-total.is-bad .jfo-total-got,
+  .jfo-total.is-bad .jfo-total-truth {
+    color: var(--caution);
+  }
+
+  .jfo-total-truth {
+    color: var(--signal);
+    font-size: 0.75rem;
+    font-weight: 600;
+  }
+
+  .jfo-result {
+    margin-top: var(--space-4);
+    padding: var(--space-3) var(--space-4);
+    border: 1.5px solid var(--signal);
+    border-radius: 10px;
+    background: var(--bg);
+  }
+
+  .jfo-summary {
+    margin-top: var(--space-1);
+    color: var(--text);
+    font-size: var(--text-base);
+    font-weight: 600;
+    line-height: 1.45;
+  }
+
+  figcaption {
+    margin-top: var(--space-4);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+
+  @container (max-width: 420px) {
+    .jfo {
+      padding: var(--space-4);
+    }
+
+    .jfo-table th,
+    .jfo-table td {
+      padding-inline: 0.3rem;
+    }
+
+    .jfo-table {
+      font-size: 0.75rem;
+    }
+
+    .jfo-seg span {
+      padding-inline: 0.5rem;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .jfo-row td {
+      transition: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .jfo-seg input:checked + span {
+      outline: 2px solid CanvasText;
+      outline-offset: -3px;
+    }
+
+    .jfo-row td.is-repeat {
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
+    }
+  }
+</style>
