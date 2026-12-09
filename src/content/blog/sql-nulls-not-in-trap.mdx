@@ -1,0 +1,315 @@
+---
+title: 'Why does NOT IN return nothing? SQL NULLs explained in 9 minutes'
+description: 'One NULL in a subquery makes NOT IN return 0 rows. How 3-valued logic works, 4 NULL traps with the fix for each, a Spark plan surprise, and the interview answer.'
+pubDate: 2026-12-09T16:00:00Z
+draft: true
+tags:
+  - sql
+  - spark
+  - fundamentals
+  - interviews
+---
+
+import Flow from '../../components/viz/Flow.astro';
+import Matrix from '../../components/viz/Matrix.astro';
+import Callout from '../../components/viz/Callout.astro';
+import Compare from '../../components/viz/Compare.astro';
+import NotInTrace from '../../components/viz/NotInTrace.astro';
+
+Here's a classic interview question. "Find the customers who have never placed an order."
+
+Most people write this:
+
+```sql
+SELECT name
+FROM customers
+WHERE customer_id NOT IN (SELECT customer_id FROM orders);
+```
+
+It reads like English. It's also wrong. On the tiny shop below it returns **0 rows**, even though 2 customers never ordered.
+
+No error. No warning. One guest checkout with an empty `customer_id` is enough to wipe out the whole result.
+
+In this post: what NULL really means, the 3-valued logic behind it, the `NOT IN` trap (with a widget to break it yourself), 3 more NULL traps, a Spark plan surprise I measured, and how to answer all of this in an interview.
+
+## The running example
+
+A small online shop. 5 customers, 6 orders:
+
+<Matrix
+  title="orders"
+  columns={['order_id', 'customer_id', 'status', 'discount', 'amount']}
+  rows={[
+    ['101', '1', 'shipped', '5', '40'],
+    ['102', '1', 'cancelled', 'NULL', '25'],
+    ['103', '2', 'shipped', 'NULL', '60'],
+    ['104', 'NULL', 'shipped', '10', '30'],
+    ['105', '2', 'NULL', 'NULL', '15'],
+    ['106', '4', 'returned', '0', '50'],
+  ]}
+  chips={{ NULL: 'caution' }}
+  caption="customers holds Ana (1), Ben (2), Chen (3), Dara (4) and Eli (5). Order 104 is a guest checkout. Order 105 has no status yet. Every query result in this post was run on this data in DuckDB 2.0.1 and Spark 4.3.0."
+/>
+
+Chen (3) and Eli (5) never ordered. Keep that in mind.
+
+## NULL means "I don't know"
+
+NULL is not zero. It's not an empty string. It's a marker that says "there's a value here, and I don't know it."
+
+That one idea explains everything else. If I don't know your customer id, is it equal to 3? I don't know. Is it different from 3? Still don't know.
+
+So SQL has a third truth value next to TRUE and FALSE: **UNKNOWN**. Any comparison with NULL gives UNKNOWN. Even `NULL = NULL`.
+
+Here's how UNKNOWN mixes with the other 2:
+
+<Matrix
+  title="3-valued logic"
+  columns={['a', 'b', 'a AND b', 'a OR b', 'NOT a']}
+  rows={[
+    ['TRUE', 'UNKNOWN', 'UNKNOWN', 'TRUE', 'FALSE'],
+    ['FALSE', 'UNKNOWN', 'FALSE', 'UNKNOWN', 'TRUE'],
+    ['UNKNOWN', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN'],
+  ]}
+  chips={{ TRUE: 'signal', UNKNOWN: 'caution', FALSE: 'muted' }}
+  caption="A trick to remember it: treat UNKNOWN as 'could be TRUE or FALSE'. If both possibilities give the same answer, that's the answer. FALSE AND anything is FALSE, TRUE OR anything is TRUE."
+/>
+
+The last piece is the one that bites. `WHERE` keeps a row only when its condition is **TRUE**. FALSE and UNKNOWN both get dropped.
+
+<Flow
+  title="What WHERE does with each row"
+  steps={[
+    { label: 'Evaluate the condition', note: 'TRUE, FALSE or UNKNOWN' },
+    { label: 'TRUE', note: 'Row kept', tone: 'signal' },
+    { label: 'FALSE or UNKNOWN', note: 'Row dropped, silently', tone: 'caution' },
+  ]}
+/>
+
+Spark's [NULL semantics page](https://spark.apache.org/docs/latest/sql-ref-null-semantics.html) says the same about conditions in `WHERE`, `HAVING` and `JOIN`: they're satisfied only when the result is True.
+
+## Trap 1: `= NULL` and `<>` quietly lose rows
+
+The first one everyone hits once:
+
+```sql
+SELECT count(*) FROM orders WHERE customer_id = NULL;   -- 0
+SELECT count(*) FROM orders WHERE customer_id IS NULL;  -- 1
+```
+
+`customer_id = NULL` is UNKNOWN for every row, so nothing comes back. Use `IS NULL`.
+
+The sneakier version is `<>`. Say you want every order that isn't cancelled:
+
+```sql
+SELECT order_id FROM orders WHERE status <> 'cancelled';
+-- 101, 103, 104, 106
+```
+
+5 orders aren't cancelled. You got 4. Order 105 has no status, `NULL <> 'cancelled'` is UNKNOWN, and `WHERE` drops it.
+
+If "no status" should count as "not cancelled", say so:
+
+```sql
+WHERE status IS DISTINCT FROM 'cancelled'   -- DuckDB, Postgres, Spark SQL
+WHERE NOT (status <=> 'cancelled')          -- Spark's null-safe equal
+```
+
+`IS DISTINCT FROM` never returns UNKNOWN. That brings back order 105.
+
+## Trap 2: NOT IN with a NULL inside
+
+Back to the opening query. Why 0 rows?
+
+`x NOT IN (a, b, c)` is shorthand for `x <> a AND x <> b AND x <> c`.
+
+So for Chen, customer 3, the database checks `3 <> 1 AND 3 <> 1 AND 3 <> 2 AND 3 <> NULL AND 3 <> 2 AND 3 <> 4`.
+
+Five TRUEs and one UNKNOWN. TRUE AND UNKNOWN is UNKNOWN. `WHERE` drops Chen.
+
+Customers who did order get FALSE, so they're dropped too. Everyone loses. Try it:
+
+<NotInTrace caption="The widget's logic matched DuckDB 2.0.1 on all 30 states shown here, and on 3,000 random lists with and without NULLs." />
+
+Flip the guest order to "Deleted" and `NOT IN` suddenly works. That's what makes this bug nasty. The query is correct until the first NULL shows up, maybe months later.
+
+The PostgreSQL docs spell it out: if there are no equal right-hand values and at least one right-hand row yields null, ["the result of the NOT IN construct will be null, not true."](https://www.postgresql.org/docs/16/functions-subquery.html)
+
+**The fixes**, all of which returned Chen and Eli in both engines:
+
+```sql
+-- 1. NOT EXISTS (my default)
+SELECT name FROM customers c
+WHERE NOT EXISTS (
+  SELECT 1 FROM orders o WHERE o.customer_id = c.customer_id
+);
+
+-- 2. Filter the NULLs out of the subquery
+WHERE customer_id NOT IN (
+  SELECT customer_id FROM orders WHERE customer_id IS NOT NULL
+);
+
+-- 3. Anti join by hand
+SELECT c.name FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.customer_id
+WHERE o.order_id IS NULL;
+```
+
+Why does `NOT EXISTS` work? It only asks "did any row make the condition TRUE?" UNKNOWN doesn't count as a match, so the guest order is simply not a match for Chen. `EXISTS` is always TRUE or FALSE, never UNKNOWN.
+
+One caveat on fix 3: check a column that can't be NULL on a real match, like the primary key `order_id`, not `customer_id`.
+
+And one difference between the fixes: a customer whose own `customer_id` is NULL is dropped by `NOT IN` (`NULL NOT IN (...)` is UNKNOWN) but kept by `NOT EXISTS` (nothing matches it). Decide which one you want.
+
+<Callout label="The rule">
+  Use NOT EXISTS for "rows with no match". Use NOT IN only on a list of literals you typed yourself, or when both the
+  outer column and the subquery column are declared NOT NULL.
+</Callout>
+
+## The Spark twist: NOT IN can also be slow
+
+Here's the part I didn't expect. Spark doesn't just answer `NOT IN` differently. It plans it differently.
+
+A `NOT IN` subquery becomes a "null-aware" anti join. Its condition is `a = b OR isnull(a = b)`: drop the row on a match, and also when the comparison is UNKNOWN. That isn't a plain equality, so a normal hash join can't run it.
+
+Spark has a special path for the single-column case. In the 4.3.0 source, it's a broadcast hash join with a null-aware flag. If it finds a NULL in the subquery while building the hash table, it [gives up and returns no rows](https://github.com/apache/spark/blob/v4.3.0/sql/core/src/main/scala/org/apache/spark/sql/execution/joins/HashedRelation.scala), which is exactly the SQL answer.
+
+2 things surprised me in that path.
+
+**It's always a broadcast.** By default the special path ignores `spark.sql.autoBroadcastJoinThreshold`. An internal setting, `spark.sql.optimizeNullAwareAntiJoin.broadcastThreshold`, defaults to -1, which means "broadcast whatever the size". I set that to `-1` (no broadcast joins) and ran both queries on 100,000 customers and 1,000,000 orders. `NOT EXISTS` switched to a sort merge join. `NOT IN` stayed a broadcast. A huge subquery in `NOT IN` still gets shipped to every executor.
+
+**Two columns fall off the fast path.** The source comment says it only supports a single column. Write `(shop_id, customer_id) NOT IN (...)` and you get a `BroadcastNestedLoopJoin`, which compares every customer with every order.
+
+I measured that one:
+
+<Compare
+  title="Customers with no orders, 2-column key (median of 5 runs)"
+  rows={[
+    { label: 'NOT EXISTS: BroadcastHashJoin', value: 0.45, display: '0.45 s', tone: 'after' },
+    { label: '(a, b) NOT IN: BroadcastNestedLoopJoin', value: 9.19, display: '9.19 s', tone: 'before' },
+  ]}
+  caption="Measured: Spark 4.3.0 local[2], Python 3.13.18, OpenJDK 21, x86_64. 20,000 customers, 200,000 orders, no NULLs, 6,667 customers without orders. Both queries returned the same count. Timings on a laptop-sized box: the ratio matters, not the seconds."
+/>
+
+About 20 times slower, for the same answer. And the gap grows with data: a nested loop's work is customers times orders.
+
+You can see it before running anything. Look for this in `EXPLAIN`:
+
+```text
+BroadcastNestedLoopJoin BuildRight, LeftAnti,
+  (((shop_id = shop_id) OR isnull((shop_id = shop_id))) AND
+   ((customer_id = customer_id) OR isnull((customer_id = customer_id))))
+```
+
+That's from Spark 4.3.0 with the `#` ids trimmed. The `OR isnull(...)` is the fingerprint of a `NOT IN`. `NOT EXISTS` with the same 2 columns gave a plain `BroadcastHashJoin`.
+
+## Trap 3: aggregates skip NULLs (except one)
+
+Run this on the orders table:
+
+```sql
+SELECT count(*), count(customer_id), count(DISTINCT customer_id),
+       avg(discount), sum(discount) / count(*)
+FROM orders;
+```
+
+<Compare
+  title="Same table, different counts"
+  rows={[
+    { label: 'count(*)', value: 6, display: '6' },
+    { label: 'count(customer_id)', value: 5, display: '5' },
+    { label: 'count(DISTINCT customer_id)', value: 3, display: '3' },
+  ]}
+  caption="Measured in DuckDB 2.0.1 and Spark 4.3.0, same results. count(DISTINCT) skips the NULL too."
+/>
+
+`count(*)` counts rows. `count(col)` counts non-NULL values. Every other aggregate skips NULLs too.
+
+So `avg(discount)` is **5**: (5 + 10 + 0) / 3 orders that have a discount. But `sum(discount) / count(*)` is **2.5**, because it divides by all 6 orders.
+
+Which is right? Depends on the question. "Average discount when there was one" is 5. "Average discount per order" is 2.5, if NULL really means "no discount". Write `avg(coalesce(discount, 0))` when you mean the second one, so the next reader knows you meant it.
+
+One more: `sum(amount)` over zero rows is **NULL**, not 0. `count` returns 0 on empty input, but `sum`, `avg`, `min` and `max` all return NULL. Dashboards that show a blank instead of $0 usually trace back to this.
+
+## Trap 4: NULLs never join, but they do group
+
+In a join, `o.customer_id = c.customer_id` is UNKNOWN for the guest order, so it never matches anything. Our inner join returns 5 rows, not 6. Spark even adds an `isnotnull(customer_id)` filter on both sides before the join, which I saw in its plan for the same join on Parquet tables. The guest order's $30 is gone from any revenue-by-customer report built on an inner join.
+
+But `GROUP BY customer_id` gives 4 groups: 1, 2, 4 and one NULL group with the guest order. `DISTINCT` and `UNION` also treat NULLs as one value.
+
+So 2 NULLs are "not equal" in a join and "the same" in a group. Here's the full picture:
+
+<Matrix
+  title="Are 2 NULLs the same?"
+  columns={['Where', 'NULL vs NULL', 'On our data']}
+  rows={[
+    ['= in WHERE or JOIN', 'No (UNKNOWN)', 'Self-join on customer_id: 9 rows'],
+    ['IS NOT DISTINCT FROM, <=>', 'Yes', 'Same self-join: 10 rows'],
+    ['GROUP BY, DISTINCT', 'Yes', '4 groups, one of them NULL'],
+    ['UNION, INTERSECT, EXCEPT', 'Yes', 'UNION of customer_id: 4 values'],
+    ['IN, NOT IN', 'No (UNKNOWN)', 'NOT IN: 0 rows'],
+  ]}
+  chips={{ Yes: 'signal', 'No (UNKNOWN)': 'caution' }}
+  caption="Measured in DuckDB 2.0.1 and Spark 4.3.0, identical results. The grouping and set operation rules are documented on Spark's NULL semantics page."
+/>
+
+If you need NULL keys to match, use a null-safe comparison. I covered the change-detection version of this in [the SCD Type 2 post](../scd-type-2-four-bugs/).
+
+**Bonus: sort order isn't portable.** `ORDER BY customer_id` put the guest order **first** in Spark and **last** in DuckDB. Spark sorts NULLs first for `ASC`. DuckDB keeps NULLs last for both `ASC` and `DESC`. PostgreSQL treats NULL as larger than everything, so last for `ASC`, first for `DESC`. If order matters, write `NULLS FIRST` or `NULLS LAST`.
+
+## In the interview
+
+**How it's usually asked**
+
+- "Find customers who have never placed an order." Then: "What happens if `orders.customer_id` has a NULL?"
+- "What's the difference between `count(*)` and `count(column)`?"
+- "Why does `WHERE x = NULL` return nothing?"
+- "`NOT IN` or `NOT EXISTS`, which would you use?"
+
+**What a strong answer covers**
+
+1. NULL means unknown, and comparisons with it return UNKNOWN, not FALSE.
+2. `WHERE` keeps only TRUE, so UNKNOWN rows disappear silently.
+3. `NOT IN` expands to a chain of `<>` joined by `AND`. One NULL makes every row FALSE or UNKNOWN, so the result is empty.
+4. The fix: `NOT EXISTS`, or filter NULLs out of the subquery. Bonus points for the performance angle: in Spark, multi-column `NOT IN` becomes a nested loop join.
+5. How you'd prevent it: `NOT NULL` constraints where the data allows, and a data test that counts NULLs in join keys.
+
+**Likely follow-ups**
+
+- "Is `LEFT JOIN ... WHERE right.key IS NULL` the same as `NOT EXISTS`?" Same result, if you test a column that's never NULL on a real match. Spark plans `NOT EXISTS` as a `LeftAnti` join directly.
+- "How do you join on columns that can be NULL?" `IS NOT DISTINCT FROM`, or `<=>` in Spark. Expect a skew question next: with `<=>`, every NULL key is the same join key, so lots of NULLs means one very busy task (see [the data skew post](../spark-data-skew-explained/)).
+- "What does `avg` do with NULLs?" Skips them. Say whether that's what the business wants, and use `coalesce` if not.
+
+## Cheat sheet
+
+<Matrix
+  title="NULL traps on one screen"
+  columns={['You wrote', 'What happens', 'Write this']}
+  rows={[
+    ['x = NULL', 'Always UNKNOWN, 0 rows', 'x IS NULL'],
+    ["status <> 'x'", 'NULL rows vanish', "status IS DISTINCT FROM 'x'"],
+    ['NOT IN (subquery)', 'One NULL, 0 rows', 'NOT EXISTS'],
+    ['(a, b) NOT IN (...) in Spark', 'Nested loop join', 'NOT EXISTS'],
+    ['count(col)', 'Skips NULLs', 'count(*) to count rows'],
+    ['avg(col)', 'Averages non-NULLs only', 'avg(coalesce(col, 0)) if NULL means 0'],
+    ['sum(col) over 0 rows', 'NULL, not 0', 'coalesce(sum(col), 0)'],
+    ['JOIN on a nullable key', 'NULL keys never match', 'IS NOT DISTINCT FROM, or <=> in Spark'],
+    ['ORDER BY nullable col', 'Engine decides where NULLs go', 'NULLS FIRST or NULLS LAST'],
+  ]}
+/>
+
+## What I learned from running it
+
+DuckDB and Spark agreed on every NULL rule I tried. 17 of my 19 queries returned identical output, and the other 2 differed only in where the NULL row was sorted. So the logic is portable, but the order of your output isn't.
+
+The plan was the real surprise. I expected `NOT IN` to be a correctness trap. I didn't expect a 2-column `NOT IN` to quietly turn into a nested loop join that was about 20 times slower than `NOT EXISTS` on the same data. Now I read `EXPLAIN` looking for `OR isnull(` too.
+
+## References
+
+- PostgreSQL 16 docs, [Subquery Expressions](https://www.postgresql.org/docs/16/functions-subquery.html): `NOT IN` with a NULL returns null, and `EXISTS` only cares whether a row comes back.
+- PostgreSQL 18 docs, [Sorting Rows](https://www.postgresql.org/docs/18/queries-order.html): NULLs sort as larger than any value by default.
+- Apache Spark docs, [NULL semantics](https://spark.apache.org/docs/latest/sql-ref-null-semantics.html): comparisons, `<=>`, aggregates, grouping, set operations and `IN`/`NOT IN`.
+- Apache Spark docs, [ORDER BY clause](https://spark.apache.org/docs/latest/sql-ref-syntax-qry-select-orderby.html): `NULLS FIRST` is the default for ascending sorts.
+- DuckDB 2.0 docs, [ORDER BY clause](https://duckdb.org/docs/2.0/sql/query_syntax/orderby.html): NULLs last by default, for `DESC` too, and the `default_null_order` setting.
+- Apache Spark 4.3.0 source: [`ExtractSingleColumnNullAwareAntiJoin`](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/planning/patterns.scala), [`JoinSelection`](https://github.com/apache/spark/blob/v4.3.0/sql/core/src/main/scala/org/apache/spark/sql/execution/SparkStrategies.scala), [`getBroadcastHashJoinBuildSide`](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/joins.scala) and [`HashedRelation`](https://github.com/apache/spark/blob/v4.3.0/sql/core/src/main/scala/org/apache/spark/sql/execution/joins/HashedRelation.scala).
+- Experiment: DuckDB 2.0.1 and PySpark 4.3.0 (local mode, OpenJDK 21) on Python 3.13.18, x86_64, run in this session on the 6-order table above and on synthetic tables generated with `spark.range`.
