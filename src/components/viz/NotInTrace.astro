@@ -1,0 +1,592 @@
+---
+/*
+  Interactive: why NOT IN returns no rows when the subquery holds a NULL.
+  Pick the query, keep or remove the guest order (customer_id NULL), and pick
+  a customer. Every customer shows the condition's value (TRUE, FALSE or
+  UNKNOWN) and whether WHERE keeps the row, and the trace expands the
+  condition for the picked customer term by term.
+
+  Rules live in not-in-trace.ts and are shared with the server render, so
+  without JavaScript this shows the default state as a complete table.
+*/
+import { CUSTOMERS, DEFAULT_STATE, QUERIES, QUERY_LABEL, view, type TV } from './not-in-trace';
+
+interface Props {
+  /** Prefix for input names, so two widgets on one page stay independent. */
+  id?: string;
+  title?: string;
+  caption?: string;
+}
+
+const { id = 'nit', title = 'Who never ordered?', caption } = Astro.props;
+
+const initial = view(DEFAULT_STATE);
+const tone = (v: TV) => (v === 'TRUE' ? 'is-true' : v === 'FALSE' ? 'is-false' : 'is-unknown');
+const current = CUSTOMERS[DEFAULT_STATE.current];
+---
+
+<figure class="nit" data-nit data-prefix={id}>
+  <p class="nit-head">
+    <span class="nit-kicker">Interactive</span>
+    <span class="nit-title">{title}</span>
+  </p>
+  <p class="nit-hint">
+    5 customers, 6 orders. Order 104 is a guest checkout, so its <code>customer_id</code> is NULL. Chen and Eli never
+    ordered. Pick a query and a customer to see how the condition is worked out.
+  </p>
+
+  <div class="nit-controls">
+    <fieldset class="nit-field">
+      <legend class="nit-label">Query</legend>
+      <div class="nit-seg">
+        {
+          QUERIES.map((q) => (
+            <label>
+              <input type="radio" name={`${id}-query`} value={q} checked={q === DEFAULT_STATE.query} disabled />
+              <span>{QUERY_LABEL[q]}</span>
+            </label>
+          ))
+        }
+      </div>
+    </fieldset>
+    <fieldset class="nit-field">
+      <legend class="nit-label">Guest order 104 (customer_id NULL)</legend>
+      <div class="nit-seg">
+        <label>
+          <input type="radio" name={`${id}-guest`} value="yes" checked={DEFAULT_STATE.guest} disabled />
+          <span>In the table</span>
+        </label>
+        <label>
+          <input type="radio" name={`${id}-guest`} value="no" checked={!DEFAULT_STATE.guest} disabled />
+          <span>Deleted</span>
+        </label>
+      </div>
+    </fieldset>
+  </div>
+
+  <pre class="nit-sql"><code data-sql>{initial.sql}</code></pre>
+
+  <table class="nit-table">
+    <caption class="nit-vh">Customers, the value of the WHERE condition for each, and whether the row is kept</caption>
+    <thead>
+      <tr>
+        <th scope="col"><span class="nit-vh">Trace this customer</span></th>
+        <th scope="col">customer_id</th>
+        <th scope="col">name</th>
+        <th scope="col">condition</th>
+        <th scope="col">WHERE</th>
+      </tr>
+    </thead>
+    <tbody>
+      {
+        CUSTOMERS.map((c, i) => (
+          <tr class:list={['nit-row', { 'is-current': i === DEFAULT_STATE.current }]} data-row={i}>
+            <td>
+              <label class="nit-pick">
+                <input
+                  type="radio"
+                  name={`${id}-row`}
+                  value={i}
+                  checked={i === DEFAULT_STATE.current}
+                  disabled
+                  aria-label={`Trace customer ${c.name}`}
+                />
+              </label>
+            </td>
+            <td class="nit-mono">{c.id}</td>
+            <td>{c.name}</td>
+            <td>
+              <span class={`nit-chip ${tone(initial.rows[i].result)}`} data-result>
+                {initial.rows[i].result}
+              </span>
+            </td>
+            <td class="nit-mono" data-kept>
+              {initial.rows[i].kept ? 'kept' : 'dropped'}
+            </td>
+          </tr>
+        ))
+      }
+    </tbody>
+  </table>
+
+  <div class="nit-trace">
+    <p class="nit-result-label">
+      Trace for <span data-who>{current.name} (customer_id {current.id})</span>
+    </p>
+    <ol class="nit-terms" data-terms>
+      {
+        initial.terms.map((t, k) => (
+          <li style={`--k: ${k}`}>
+            <code>{t.text}</code>
+            <span class={`nit-chip ${tone(t.value)}`}>{t.value}</span>
+          </li>
+        ))
+      }
+    </ol>
+    <p class="nit-joiner" data-joiner>{initial.joiner}</p>
+    <p class="nit-final">
+      Condition: <span class={`nit-chip ${tone(initial.result)}`} data-final>{initial.result}</span>
+      <span data-final-text>{initial.kept ? 'WHERE keeps the row.' : 'WHERE drops the row.'}</span>
+    </p>
+  </div>
+
+  <div class="nit-result">
+    <p class="nit-result-label">Result</p>
+    <p class="nit-summary" data-summary aria-live="polite">{initial.summary}</p>
+  </div>
+
+  {caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<script>
+  import { CUSTOMERS, view, type Query, type TV } from './not-in-trace';
+
+  const tone = (v: TV) => (v === 'TRUE' ? 'is-true' : v === 'FALSE' ? 'is-false' : 'is-unknown');
+  const chip = (v: TV) => {
+    const s = document.createElement('span');
+    s.className = `nit-chip ${tone(v)}`;
+    s.textContent = v;
+    return s;
+  };
+  const setChip = (el: HTMLElement | null, v: TV) => {
+    if (!el) return;
+    el.className = `nit-chip ${tone(v)}`;
+    el.textContent = v;
+  };
+
+  for (const root of document.querySelectorAll<HTMLElement>('[data-nit]')) {
+    const prefix = root.dataset.prefix ?? 'nit';
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const rows = [...root.querySelectorAll<HTMLTableRowElement>('[data-row]')];
+    const terms = root.querySelector<HTMLOListElement>('[data-terms]');
+    const read = (field: string) =>
+      root.querySelector<HTMLInputElement>(`input[name="${prefix}-${field}"]:checked`)?.value ?? '';
+
+    const update = () => {
+      const current = Number(read('row'));
+      const v = view({ query: read('query') as Query, guest: read('guest') === 'yes', current });
+      for (const tr of rows) {
+        const i = Number(tr.dataset.row);
+        tr.classList.toggle('is-current', i === current);
+        setChip(tr.querySelector<HTMLElement>('[data-result]'), v.rows[i].result);
+        const kept = tr.querySelector<HTMLElement>('[data-kept]');
+        if (kept) kept.textContent = v.rows[i].kept ? 'kept' : 'dropped';
+      }
+      const sql = root.querySelector<HTMLElement>('[data-sql]');
+      if (sql) sql.textContent = v.sql;
+      const who = root.querySelector<HTMLElement>('[data-who]');
+      const c = CUSTOMERS[current];
+      if (who) who.textContent = `${c.name} (customer_id ${c.id})`;
+      if (terms) {
+        terms.replaceChildren(
+          ...v.terms.map((t, k) => {
+            const li = document.createElement('li');
+            li.style.setProperty('--k', String(k));
+            const code = document.createElement('code');
+            code.textContent = t.text;
+            li.append(code, chip(t.value));
+            return li;
+          }),
+        );
+      }
+      const joiner = root.querySelector<HTMLElement>('[data-joiner]');
+      if (joiner) joiner.textContent = v.joiner;
+      setChip(root.querySelector<HTMLElement>('[data-final]'), v.result);
+      const finalText = root.querySelector<HTMLElement>('[data-final-text]');
+      if (finalText) finalText.textContent = v.kept ? 'WHERE keeps the row.' : 'WHERE drops the row.';
+      const summary = root.querySelector<HTMLElement>('[data-summary]');
+      if (summary) summary.textContent = v.summary;
+    };
+
+    for (const input of root.querySelectorAll<HTMLInputElement>('input[type="radio"]')) {
+      input.disabled = false;
+      input.addEventListener('change', update);
+    }
+    // Clicking anywhere on a row traces that customer.
+    for (const tr of rows) {
+      tr.addEventListener('click', (e) => {
+        const radio = tr.querySelector<HTMLInputElement>('input[type="radio"]');
+        if (!radio || e.target === radio) return;
+        radio.checked = true;
+        update();
+      });
+    }
+    root.classList.add('is-live');
+    update();
+
+    // The first time the widget scrolls into view, the trace terms appear one after another.
+    if (!reduce.matches && 'IntersectionObserver' in window) {
+      root.classList.add('is-armed');
+      const io = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((e) => e.isIntersecting)) {
+            root.classList.add('is-in-view');
+            io.disconnect();
+          }
+        },
+        { threshold: 0.2 },
+      );
+      io.observe(root);
+    }
+  }
+</script>
+
+<style>
+  .nit {
+    container-type: inline-size;
+    margin-block: var(--space-6);
+    padding: var(--space-5);
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-m);
+    background-color: var(--surface);
+    background-image:
+      linear-gradient(var(--grid) 1px, transparent 1px),
+      linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+    background-size: 24px 24px;
+  }
+
+  .nit code,
+  .nit-mono {
+    font-family: var(--font-mono);
+  }
+
+  .nit-vh {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .nit-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--space-1) var(--space-3);
+  }
+
+  .nit-kicker,
+  .nit-result-label {
+    color: var(--signal);
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .nit-title {
+    color: var(--text);
+    font-size: var(--text-md);
+    font-weight: 650;
+    line-height: 1.25;
+  }
+
+  .nit-hint {
+    margin-top: var(--space-2);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+
+  .nit-controls {
+    display: grid;
+    gap: var(--space-3);
+    margin-top: var(--space-4);
+  }
+
+  .nit-field {
+    display: grid;
+    gap: var(--space-1);
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .nit-label {
+    float: left;
+    padding: 0;
+    color: var(--text);
+    font-size: var(--text-sm);
+    font-weight: 650;
+    line-height: 1.3;
+  }
+
+  /* Segmented control built from real radio buttons */
+  .nit-seg {
+    display: inline-flex;
+    flex-wrap: wrap;
+    justify-self: start;
+    max-width: 100%;
+    border: 1px solid var(--rule-strong);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+
+  .nit-seg label {
+    position: relative;
+    display: flex;
+    flex: 1 1 auto;
+  }
+
+  .nit-seg label + label {
+    border-left: 1px solid var(--rule-strong);
+  }
+
+  .nit-seg input {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+
+  .nit-seg span {
+    flex: 1 1 auto;
+    padding: 0.35rem 0.8rem;
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    font-weight: 550;
+    line-height: 1.3;
+    text-align: center;
+  }
+
+  .nit-seg input:checked + span {
+    background: var(--signal);
+    color: var(--on-signal);
+  }
+
+  .nit-seg input:focus-visible + span {
+    outline: 2px solid var(--signal);
+    outline-offset: -4px;
+    box-shadow: inset 0 0 0 4px var(--bg);
+  }
+
+  .nit-seg input:disabled {
+    cursor: default;
+  }
+
+  .nit:not(.is-live) .nit-seg input:not(:checked) + span {
+    color: var(--text-muted);
+  }
+
+  .nit-sql {
+    margin: var(--space-4) 0 0;
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius-s);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 0.8125rem;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .nit-table {
+    width: 100%;
+    margin-top: var(--space-4);
+    border-collapse: separate;
+    border-spacing: 0 3px;
+    font-size: 0.8125rem;
+  }
+
+  .nit-table th,
+  .nit-table td {
+    padding: 0.4rem var(--space-2);
+    text-align: left;
+    vertical-align: middle;
+  }
+
+  .nit-table thead th {
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 0.6875rem;
+    font-weight: 600;
+  }
+
+  .nit-row td {
+    border-block: 1.5px solid transparent;
+    background: var(--bg);
+    color: var(--text);
+  }
+
+  .nit-row td:first-child {
+    width: 2rem;
+    border-left: 1.5px solid transparent;
+    border-radius: 6px 0 0 6px;
+  }
+
+  .nit-row td:last-child {
+    border-right: 1.5px solid transparent;
+    border-radius: 0 6px 6px 0;
+  }
+
+  .nit.is-live .nit-row {
+    cursor: pointer;
+  }
+
+  .nit-row.is-current td {
+    border-color: var(--signal);
+    background: var(--surface-2);
+    font-weight: 600;
+  }
+
+  .nit-pick {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .nit-pick input {
+    width: 1rem;
+    height: 1rem;
+    margin: 0;
+    accent-color: var(--signal);
+  }
+
+  /* Trace terms and chips are rebuilt by the script, so these rules can't rely on scoped attributes. */
+  .nit :global(.nit-chip) {
+    display: inline-block;
+    padding: 0.05rem 0.4rem;
+    border: 1px solid currentColor;
+    border-radius: 4px;
+    font-family: var(--font-mono);
+    font-size: 0.6875rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    line-height: 1.4;
+  }
+
+  .nit :global(.nit-chip.is-true) {
+    color: var(--signal);
+  }
+
+  .nit :global(.nit-chip.is-false) {
+    color: var(--text-muted);
+  }
+
+  .nit :global(.nit-chip.is-unknown) {
+    color: var(--caution);
+  }
+
+  .nit-trace {
+    margin-top: var(--space-4);
+    padding: var(--space-3) var(--space-4);
+    border: 1px dashed var(--rule-strong);
+    border-radius: 10px;
+    background: var(--bg);
+  }
+
+  .nit-terms {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    margin: var(--space-2) 0 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .nit-terms :global(li) {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.25rem 0.5rem;
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+    background: var(--surface);
+    font-size: 0.8125rem;
+    transition:
+      opacity 0.35s ease,
+      transform 0.35s ease;
+    transition-delay: calc(var(--k, 0) * 90ms);
+  }
+
+  .nit.is-armed:not(.is-in-view) .nit-terms :global(li) {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+
+  .nit .nit-terms :global(li > code) {
+    padding: 0;
+    background: none;
+    color: var(--text);
+    font-size: 0.8125rem;
+  }
+
+  .nit-joiner {
+    margin-top: var(--space-2);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+
+  .nit-final {
+    margin-top: var(--space-2);
+    color: var(--text);
+    font-size: var(--text-sm);
+    font-weight: 600;
+  }
+
+  .nit-result {
+    margin-top: var(--space-4);
+    padding: var(--space-3) var(--space-4);
+    border: 1.5px solid var(--signal);
+    border-radius: 10px;
+    background: var(--bg);
+  }
+
+  .nit-summary {
+    margin-top: var(--space-1);
+    color: var(--text);
+    font-size: var(--text-base);
+    font-weight: 600;
+    line-height: 1.45;
+  }
+
+  figcaption {
+    margin-top: var(--space-4);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+
+  @container (max-width: 380px) {
+    .nit {
+      padding: var(--space-4);
+    }
+
+    .nit-table th,
+    .nit-table td {
+      padding-inline: 0.25rem;
+    }
+
+    .nit-table {
+      font-size: 0.75rem;
+    }
+
+    .nit-row td:first-child {
+      width: 1.5rem;
+    }
+
+    .nit-seg span {
+      padding-inline: 0.5rem;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .nit-terms :global(li) {
+      transition: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .nit-seg input:checked + span {
+      outline: 2px solid CanvasText;
+      outline-offset: -3px;
+    }
+
+    .nit-row.is-current td {
+      border-color: Highlight;
+    }
+  }
+</style>
