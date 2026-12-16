@@ -1,8 +1,8 @@
 ---
-title: 'Why did cache() make my Spark job slower? Caching explained in 9 minutes'
-description: 'Caching a DataFrame used by 3 reports made this Spark job 53% slower. What cache() really does, the break-even rule, 3 traps, and the interview answer.'
-pubDate: 2026-12-16T16:00:00Z
-draft: true
+title: 'cache() made my Spark job 53% slower. So when does it pay off?'
+description: 'Caching cost more than it saved, until a one-line change flipped it. What cache() really does in Spark, the break-even rule, 3 traps and the interview answer.'
+pubDate: 2026-12-16T23:40:00Z
+draft: false
 tags:
   - spark
   - performance
@@ -24,7 +24,7 @@ So I tested it. One DataFrame, used by 3 reports. Without `cache()` the 3 report
 
 Then I changed one line in how the DataFrame was built, and the same `cache()` started winning.
 
-In this post: what `cache()` really does (4 things I checked), the experiment, the break-even rule that explains both results, 3 caching traps, and how to answer this in an interview.
+Below: what `cache()` actually does, why it lost, why it then won, and 3 traps I ran into along the way. Then how I'd answer the interview question now.
 
 ## Caching, in one minute
 
@@ -151,23 +151,23 @@ shipped = (orders
 
 Same 3 reports: 60.8 s without cache, 55.2 s with it. The cache wins. Building it cost about 21.7 seconds, but each later action saved about 13 seconds on average. With 6 reports it's 111.9 s against 68.1 s, 39% less time.
 
-That's the whole rule:
+So here's the rule:
 
 <Callout label="The rule">
   Cache when (number of later actions) x (time saved per action) is bigger than the time it takes to build the cache.
   The time saved per action is what it costs to recompute the DataFrame, minus what it costs to read the cache.
 </Callout>
 
-Worked out with my numbers:
+With my numbers:
 
 - **Cheap DataFrame:** build cost about 9 s, and the 5 later actions saved about 0.6 s each on average. On paper it needs about 16 more actions (17 in total) to pay back. In my 6 actions it never did.
 - **Dedupe DataFrame:** build cost about 21.7 s, saving about 13 s per later action. It wins from the 3rd action.
 
-Play with both:
+Try both yourself:
 
 <CacheBreakEven caption="Every block is measured: PySpark 4.3.0, local[2], from the median run (by 6-action total) of 3 runs of a 6-action job. Pick 1 action to see the pure cost of caching something you use once." />
 
-One honest caveat. My Parquet files sat on a local disk that the OS had already cached, which is about as cheap as a read gets. Reading from S3 or another object store usually costs more, which makes recomputing more expensive and moves the break-even point earlier. I didn't measure that here, so treat it as reasoning, not a result.
+A caveat, though. My Parquet files sat on a local disk that the OS had already cached, which is about as cheap as a read gets. Reading from S3 or another object store usually costs more, which makes recomputing more expensive and moves the break-even point earlier. I didn't measure that here, so treat it as reasoning, not a result.
 
 ## 3 traps
 
