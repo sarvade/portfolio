@@ -1,0 +1,276 @@
+---
+title: 'Why did cache() make my Spark job slower? Caching explained in 9 minutes'
+description: 'Caching a DataFrame used by 3 reports made this Spark job 53% slower. What cache() really does, the break-even rule, 3 traps, and the interview answer.'
+pubDate: 2026-12-16T16:00:00Z
+draft: true
+tags:
+  - spark
+  - performance
+  - fundamentals
+  - interviews
+---
+
+import Flow from '../../components/viz/Flow.astro';
+import Matrix from '../../components/viz/Matrix.astro';
+import Callout from '../../components/viz/Callout.astro';
+import Compare from '../../components/viz/Compare.astro';
+import CacheBreakEven from '../../components/viz/CacheBreakEven.astro';
+
+"When would you cache a DataFrame in Spark?"
+
+The answer almost everyone gives: "When you use it more than once." It sounds right. It's what I would have said.
+
+So I tested it. One DataFrame, used by 3 reports. Without `cache()` the 3 reports took **13.3 s**. With `cache()` they took **20.4 s**. That's 53% slower, for doing the "right" thing.
+
+Then I changed one line in how the DataFrame was built, and the same `cache()` started winning.
+
+In this post: what `cache()` really does (4 things I checked), the experiment, the break-even rule that explains both results, 3 caching traps, and how to answer this in an interview.
+
+## Caching, in one minute
+
+Spark is lazy. A DataFrame isn't data, it's a recipe: read these files, filter, select.
+
+Every **action** (`count()`, `collect()`, a write) runs the whole recipe from the start. 3 actions means the files get read and filtered 3 times.
+
+`cache()` tells Spark: the next time you cook this recipe, keep the result. Later actions start from the kept copy instead of the files.
+
+<Flow
+  title="3 actions on one DataFrame"
+  steps={[
+    { label: 'No cache', note: 'Each action: read Parquet, filter, then its own work. The recipe runs 3 times.', tone: 'muted' },
+    { label: 'Action 1 with cache()', note: 'Read, filter, store the result in memory, then its own work', tone: 'caution' },
+    { label: 'Actions 2 and 3 with cache()', note: 'Read the stored copy, then their own work', tone: 'signal' },
+  ]}
+/>
+
+So the trade is simple. You pay once to store. You save on every later action. Whether that's a good deal depends on the numbers, and that's the whole post.
+
+## The running example
+
+An `orders` table: 10.1 million rows in 8 Parquet files, 844 MB on disk (as `du` counts it). About 1% of the rows are duplicates, the kind you get from at-least-once ingestion.
+
+I build a `shipped` DataFrame and run 3 reports on it:
+
+```python
+orders = spark.read.parquet("orders_raw/")
+
+shipped = (orders
+    .filter("status = 'shipped'")
+    .select("order_id", "customer_id", "country", "amount", "order_ts")
+    .withColumn("day", F.to_date("order_ts")))
+
+shipped.cache()   # the line this post is about
+
+# revenue by country
+shipped.groupBy("country").agg(F.sum("amount")).collect()
+
+# top 10 customers
+(shipped.groupBy("customer_id").agg(F.sum("amount").alias("s"))
+        .orderBy(F.desc("s")).limit(10).collect())
+
+# orders per day
+shipped.groupBy("day").count().collect()
+```
+
+Everything ran in PySpark 4.3.0 in local mode with 2 cores and a 3 GB driver. Each setup ran a 6-action job 3 times, each in a fresh Spark application. I report the median run (by 6-action total), and a 3-report number is that run's first 3 actions.
+
+## What cache() actually does
+
+Before timing anything, I checked what Spark does at each step. I read the answers from Spark's REST API, which is what the Storage tab in the Spark UI shows.
+
+**1. `cache()` does nothing yet.** Right after the call, `shipped.storageLevel` already reports a storage level, but the Storage tab is empty. No data is stored until an action runs.
+
+**2. The first action stores only what it touched.** I called `show(5)`. Spark cached **1 of 8** partitions, 33.8 MB. It only needed 5 rows, so it only computed one partition. A `count()` afterwards filled all 8.
+
+<Matrix
+  title="The Storage tab after each step (measured)"
+  columns={['Step', 'Partitions cached', 'Memory used']}
+  rows={[
+    ['shipped.cache()', '0 of 8', '0 MB'],
+    ['shipped.show(5)', '1 of 8', '33.8 MB'],
+    ['shipped.count()', '8 of 8', '270.5 MB'],
+    ['shipped.unpersist()', 'Gone', '0 MB'],
+  ]}
+  caption="PySpark 4.3.0, local[2]. The cached DataFrame has 8,081,120 rows and 6 columns."
+/>
+
+**3. It's stored in memory as compressed columns, and it's bigger than Parquet.** The DataFrame cache uses an in-memory columnar format and picks a compression codec per column ([Spark docs](https://spark.apache.org/docs/latest/sql-performance-tuning.html#caching-data)). The default storage level is `MEMORY_AND_DISK` (PySpark calls it `MEMORY_AND_DISK_DESER`): partitions that don't fit in memory go to local disk.
+
+I wrote the same 8.1 million rows to Parquet to compare:
+
+<Compare
+  title="The same 8.1 million rows, stored 2 ways"
+  rows={[
+    { label: 'Parquet on disk (snappy)', value: 166, display: '166 MB', tone: 'after' },
+    { label: 'Spark cache in memory', value: 270.5, display: '270.5 MB', tone: 'before' },
+  ]}
+  caption="Measured. Parquet size from du, cache size from the Storage tab. Your ratio depends on the data."
+/>
+
+**4. Spark finds the cache by comparing plans, not variables.** I built a brand new DataFrame with the exact same read, filter and select, and never called `cache()` on it. Its `explain()` showed `InMemoryTableScan`, so it read the cache. When I wrote the same logic in a different order (select first, filter second), it went back to the Parquet files.
+
+That's by design. Spark's `CacheManager` swaps in cached data for any plan that ["returns the `sameResult`"](https://github.com/apache/spark/blob/v4.3.0/sql/core/src/main/scala/org/apache/spark/sql/execution/CacheManager.scala) as the cached one. Hold on to that, it comes back in trap 2.
+
+## The experiment
+
+Here are the 3 reports, timed one by one:
+
+<Matrix
+  title="3 reports on the cheap DataFrame (median run, seconds)"
+  columns={['Action', 'No cache', 'cache()']}
+  rows={[
+    ['Revenue by country', '4.0', '13.0'],
+    ['Top 10 customers', '7.2', '6.5'],
+    ['Orders per day', '2.1', '0.9'],
+    ['Total', '13.3', '20.4'],
+  ]}
+  caption="PySpark 4.3.0, local[2], 3 GB driver, OpenJDK 21, x86_64. The first 3 actions of the median 6-action run. The first cached action includes building the cache."
+/>
+
+2 things jump out.
+
+**Building the cache was expensive.** The first action took about 9 seconds longer with `cache()`. Spark had to turn 8 million rows into compressed column batches. A good part of that was compression. In 3 separate pairs of runs, turning off `spark.sql.inMemoryColumnarStorage.compressed` took the first cached action from a median of 15.8 s to 10.4 s. That batch ran slower overall than the main runs, but the gap held in every pair.
+
+**The later actions barely got faster.** Reading this DataFrame from Parquet was already cheap: a filter on one column and 6 columns read with Spark's vectorized reader, from a local disk that earlier runs had left in the OS file cache. And "top 10 customers" still took 6.5 s reading from the cache, because most of its work is the aggregation and sort by `customer_id`, which happen *after* the cached point. The cache can't skip work that comes after it.
+
+So I paid 9 seconds to save 1.9.
+
+## When it pays: the break-even rule
+
+Now the one-line change. Remember the duplicates? Real pipelines remove them before reporting:
+
+```python
+shipped = (orders
+    .dropDuplicates(["order_id"])     # new: shuffles nearly all 10.1M rows
+    .filter("status = 'shipped'")
+    .select("order_id", "customer_id", "country", "amount", "order_ts")
+    .withColumn("day", F.to_date("order_ts")))
+```
+
+`dropDuplicates` moves nearly every row across the network (well, across local disk here) so that copies of the same `order_id` meet. Without a cache, every action pays for that shuffle again.
+
+Same 3 reports: 60.8 s without cache, 55.2 s with it. The cache wins. Building it cost about 21.7 seconds, but each later action saved about 13 seconds on average. With 6 reports it's 111.9 s against 68.1 s, 39% less time.
+
+That's the whole rule:
+
+<Callout label="The rule">
+  Cache when (number of later actions) x (time saved per action) is bigger than the time it takes to build the cache.
+  The time saved per action is what it costs to recompute the DataFrame, minus what it costs to read the cache.
+</Callout>
+
+Worked out with my numbers:
+
+- **Cheap DataFrame:** build cost about 9 s, and the 5 later actions saved about 0.6 s each on average. On paper it needs about 16 more actions (17 in total) to pay back. In my 6 actions it never did.
+- **Dedupe DataFrame:** build cost about 21.7 s, saving about 13 s per later action. It wins from the 3rd action.
+
+Play with both:
+
+<CacheBreakEven caption="Every block is measured: PySpark 4.3.0, local[2], from the median run (by 6-action total) of 3 runs of a 6-action job. Pick 1 action to see the pure cost of caching something you use once." />
+
+One honest caveat. My Parquet files sat on a local disk that the OS had already cached, which is about as cheap as a read gets. Reading from S3 or another object store usually costs more, which makes recomputing more expensive and moves the break-even point earlier. I didn't measure that here, so treat it as reasoning, not a result.
+
+## 3 traps
+
+### Trap 1: `show()` warms only part of the cache
+
+As we saw, `show(5)` cached 1 partition out of 8. If you "warm" a cache with `show()` or `take()` and then time the next action, you're timing a half-built cache.
+
+If you want the cache fully built at a known point, use an action that touches every partition, like `count()`. But only if you'll reuse it, because that's one more full pass.
+
+### Trap 2: a cache can serve old data, even to a fresh read
+
+This one surprised me. I cached a small Parquet folder (1,000 rows). Then I copied a new file into that folder from outside Spark (500 more rows), the way another job or tool would.
+
+<Flow
+  title="Cached data after a write from outside Spark (measured)"
+  steps={[
+    { label: 'Cache the folder', note: 'count() = 1,000' },
+    { label: 'Another job adds a file', note: 'The folder now holds 1,500 rows', tone: 'muted' },
+    { label: 'A brand new spark.read', note: 'count() = 1,000, served from the cache', tone: 'caution' },
+    { label: 'refreshByPath(path)', note: 'count() = 1,500', tone: 'signal' },
+  ]}
+/>
+
+The fresh `spark.read.parquet(...)` had the same plan as the cached one, so Spark swapped in the cache (point 4 above). Without the cache, the same fresh read returned 1,500. Even a different query on a fresh read, with an extra filter, got 1,000: Spark matches the cached part of a plan too.
+
+One more detail from the control run: a DataFrame object you created *before* the new file landed keeps returning 1,000 with or without a cache, because Spark lists the files when the DataFrame is created. Read the path again to see new files.
+
+When the write goes through the same Spark session, Spark handles it: appending with `df.write` refreshed the cache and every count showed 1,500. The danger is a different job, or a different tool, writing to the same path while a long-running session (a notebook, a streaming job) holds a cache.
+
+The fix: `spark.catalog.refreshByPath(path)`, `unpersist()`, or don't keep caches alive longer than the data stays the same.
+
+### Trap 3: the cache isn't free memory
+
+My cache used 270 MB for data that takes 166 MB as Parquet. That memory comes from the same pool Spark uses for joins, sorts and aggregations.
+
+Spark's [memory docs](https://spark.apache.org/docs/latest/tuning.html#memory-management-overview) explain the deal: execution can evict cached blocks, but only down to a protected share (`spark.memory.storageFraction`, half of the pool by default). So a big cache can leave your joins and aggregations with less room, and they can spill to disk sooner. (That's from the docs. I didn't measure it here.)
+
+Call `unpersist()` when you're done. A cache you forgot about keeps holding memory until Spark evicts it or the application ends.
+
+## In the interview
+
+**How it's usually asked**
+
+- "When would you cache a DataFrame?"
+- "What's the difference between `cache()` and `persist()`?"
+- "Is `cache()` an action or a transformation?"
+- "What happens if the cached data doesn't fit in memory?"
+
+**What a strong answer covers**
+
+1. Spark is lazy, so every action recomputes the DataFrame from the source. A cache stores the result the first time an action computes it.
+2. `cache()` is `persist()` with the default storage level. For DataFrames that's `MEMORY_AND_DISK` (`MEMORY_AND_DISK_DESER` in PySpark), configurable with `spark.sql.defaultCacheStorageLevel` since Spark 4.0. `persist()` lets you pick another level, like `DISK_ONLY`.
+3. It's lazy itself: nothing is stored until an action runs, and that action only caches the partitions it computes.
+4. It's a trade: a one-time build cost against a saving on each reuse. Cache DataFrames that are expensive to recompute (shuffles, joins, dedupes, heavy UDFs) and reused. A cheap scan and filter may not be worth it.
+5. How you'd check: `explain()` shows `InMemoryTableScan`, the Storage tab shows the size and how many partitions are cached, and you time the job with and without it.
+
+**Likely follow-ups**
+
+- "And for an RDD?" `RDD.cache()` defaults to `MEMORY_ONLY`. If a partition doesn't fit, it's [recomputed when needed](https://spark.apache.org/docs/latest/rdd-programming-guide.html#rdd-persistence) instead of going to disk.
+- "Cache or checkpoint?" A cache keeps the plan, so a lost partition is recomputed from the source. `checkpoint()` writes the data to the checkpoint directory and [truncates the plan](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.checkpoint.html), which helps when a plan grows huge in iterative loops.
+- "How do you remove it?" `unpersist()`, or `spark.catalog.clearCache()` for everything.
+- "Does `cache()` help a job that runs one action?" No. In my run it turned 4.0 s into 13.0 s.
+
+## Cheat sheet
+
+<Matrix
+  title="Spark caching on one screen"
+  columns={['Situation', 'What happens', 'Do this']}
+  rows={[
+    ['Used by 1 action', 'Pure overhead', "Don't cache"],
+    ['Cheap to recompute (scan, filter)', 'May never pay back', 'Measure before caching'],
+    ['Expensive (shuffle, join, dedupe) and reused', 'Pays back quickly', 'cache(), then unpersist()'],
+    ['cache() called', 'Nothing stored yet', 'Expect the first action to be slower'],
+    ['show() or take() after cache()', 'Caches only some partitions', 'count() if you need it all'],
+    ['Default level', 'DataFrame: MEMORY_AND_DISK (_DESER in PySpark). RDD: MEMORY_ONLY', 'persist(level) to choose'],
+    ['Did it work?', 'explain() shows InMemoryTableScan', 'Check the Storage tab too'],
+    ['Path changed outside Spark', 'Even fresh reads get old data', 'refreshByPath() or unpersist()'],
+    ['Very long plan in a loop', 'Cache keeps the whole plan', 'checkpoint()'],
+  ]}
+/>
+
+## What I learned running it
+
+I expected caching to be a small, safe win whenever a DataFrame is reused. It wasn't. On a cheap DataFrame, the build cost was bigger than everything it saved, and that held in all 3 runs.
+
+The more useful lesson: "reused" isn't the test. "Expensive to rebuild and reused enough times" is, and the only way to know is to time it. I also didn't expect a fresh `spark.read` to return old data. Since a cache is matched by plan, any query that reads the same path in the same way can land on it.
+
+## How to reproduce
+
+The data is synthetic, generated with `spark.range` and hash functions: 10 million orders plus a 1% sample appended as duplicates, written as 8 Parquet files. Each run:
+
+1. Start a fresh `SparkSession` with `master("local[2]")` and `spark.driver.memory=3g`.
+2. Read the files once with a throwaway aggregation before timing anything. With 844 MB of data, 7 GB of RAM and back-to-back runs, the files stayed in the OS file cache.
+3. Build `shipped` (with or without `dropDuplicates`), optionally `cache()` it, then run the 6 actions one by one and time each.
+4. Read cached partitions and memory from `/api/v1/applications/<app-id>/storage/rdd`, and Parquet scan rows from the `/sql` endpoint, to confirm what each action read.
+
+A separate set of 3-action runs (3 of each) told the same story: 11.6 s against 21.1 s for the cheap DataFrame, 57.0 s against 53.6 s for the dedupe one.
+
+## References
+
+- Apache Spark docs, [Performance Tuning: Caching Data](https://spark.apache.org/docs/latest/sql-performance-tuning.html#caching-data): in-memory columnar format, `inMemoryColumnarStorage.compressed`, `unpersist()`.
+- Apache Spark docs, [RDD Persistence](https://spark.apache.org/docs/latest/rdd-programming-guide.html#rdd-persistence): storage levels, `MEMORY_ONLY` as the RDD default, LRU eviction.
+- Apache Spark docs, [Memory Management Overview](https://spark.apache.org/docs/latest/tuning.html#memory-management-overview): execution and storage share one pool, `spark.memory.storageFraction`.
+- PySpark docs, [`DataFrame.checkpoint`](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.checkpoint.html) and [`Catalog.refreshByPath`](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.Catalog.refreshByPath.html).
+- Apache Spark 4.3.0 source: [`CacheManager`](https://github.com/apache/spark/blob/v4.3.0/sql/core/src/main/scala/org/apache/spark/sql/execution/CacheManager.scala) (plan matching with `sameResult`), [`SQLConf`](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/internal/SQLConf.scala) (`spark.sql.defaultCacheStorageLevel`, default `MEMORY_AND_DISK`, since 4.0.0) and [`InsertIntoHadoopFsRelationCommand`](https://github.com/apache/spark/blob/v4.3.0/sql/core/src/main/scala/org/apache/spark/sql/execution/datasources/InsertIntoHadoopFsRelationCommand.scala) (Spark's own writes re-cache the path).
+- Experiment: PySpark 4.3.0 (local mode, OpenJDK 21) on Python 3.13.18, x86_64, 2 cores, run in this session on synthetic data generated with `spark.range`.
