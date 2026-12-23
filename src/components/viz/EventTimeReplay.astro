@@ -1,0 +1,609 @@
+---
+/*
+  Interactive: a 10-minute windowed count in Spark Structured Streaming with a
+  watermark, replayed one micro-batch at a time. Pick the stream (normal, or
+  one device with a bad clock), the watermark delay and the output mode. Each
+  batch row shows the watermark in effect, every order placed in its window
+  (counted, counted although older than the watermark, or dropped), then where
+  the watermark moves and what the sink receives.
+
+  Every combination is rendered at build time from event-time-replay.ts, whose
+  rules reproduce 16 real PySpark 4.3.0 runs. The script only switches which
+  one is visible, so without JavaScript the default state reads completely.
+*/
+import {
+  DEFAULT_INPUTS,
+  DELAYS,
+  MODES,
+  SCENARIOS,
+  WINDOW_MINUTES,
+  clock,
+  replay,
+  windowLabel,
+  type Inputs,
+  type Scenario,
+  type WindowCount,
+} from './event-time-replay';
+
+interface Props {
+  id?: string;
+  title?: string;
+  caption?: string;
+}
+
+const { id = 'etr', title = 'Replay the stream, one micro-batch at a time', caption } = Astro.props;
+
+const scenarios = Object.keys(SCENARIOS) as Scenario[];
+const combos: Inputs[] = scenarios.flatMap((scenario) =>
+  DELAYS.flatMap((delay) => MODES.map((mode) => ({ scenario, delay, mode }))),
+);
+const key = (i: Inputs) => `${i.scenario}-${i.delay}-${i.mode}`;
+const isDefault = (i: Inputs) => key(i) === key(DEFAULT_INPUTS);
+const wm = (m: number | null) => (m === null ? 'not set' : clock(m));
+const rows = (list: WindowCount[]) => list.map((r) => `${windowLabel(r.window)}: ${r.count}`).join(', ');
+const modeLabel = { append: 'append', update: 'update' } as const;
+---
+
+<figure class="etr" data-etr data-prefix={id}>
+  <p class="etr-head">
+    <span class="etr-kicker">Interactive</span>
+    <span class="etr-title">{title}</span>
+  </p>
+  <p class="etr-hint">
+    Each row is one micro-batch, in the order Spark read it. Each column is a 10-minute window of event time. A hatched
+    cell means that window is already closed when the batch runs, so anything landing there is dropped.
+  </p>
+
+  <div class="etr-controls">
+    <fieldset class="etr-field">
+      <legend class="etr-label">Stream</legend>
+      <div class="etr-seg">
+        {
+          scenarios.map((s) => (
+            <label>
+              <input type="radio" name={`${id}-scenario`} value={s} checked={s === DEFAULT_INPUTS.scenario} disabled />
+              <span>{SCENARIOS[s].label}</span>
+            </label>
+          ))
+        }
+      </div>
+    </fieldset>
+    <fieldset class="etr-field">
+      <legend class="etr-label">withWatermark delay</legend>
+      <div class="etr-seg">
+        {
+          DELAYS.map((d) => (
+            <label>
+              <input type="radio" name={`${id}-delay`} value={d} checked={d === DEFAULT_INPUTS.delay} disabled />
+              <span>{d} min</span>
+            </label>
+          ))
+        }
+      </div>
+    </fieldset>
+    <fieldset class="etr-field">
+      <legend class="etr-label">Output mode</legend>
+      <div class="etr-seg">
+        {
+          MODES.map((m) => (
+            <label>
+              <input type="radio" name={`${id}-mode`} value={m} checked={m === DEFAULT_INPUTS.mode} disabled />
+              <span>{modeLabel[m]}</span>
+            </label>
+          ))
+        }
+      </div>
+    </fieldset>
+  </div>
+
+  <ul class="etr-legend" aria-label="Legend">
+    <li><span class="etr-chip is-counted">12:07</span> counted</li>
+    <li><span class="etr-chip is-counted is-older">12:11</span> counted, though older than the watermark</li>
+    <li><span class="etr-chip is-dropped">12:05</span> dropped as too late</li>
+  </ul>
+
+  {
+    combos.map((inputs) => {
+      const r = replay(inputs);
+      return (
+        <div class="etr-view" data-view={key(inputs)} hidden={!isDefault(inputs)}>
+          <p class="etr-sr">
+            {SCENARIOS[inputs.scenario].label}, watermark delay {inputs.delay} minutes, {inputs.mode} mode.{' '}
+            {SCENARIOS[inputs.scenario].note}
+          </p>
+          <div class="etr-tablewrap">
+            <table class="etr-table">
+              <thead>
+                <tr>
+                  <th scope="col" class="etr-corner">
+                    Batch
+                    <span class="etr-sub">watermark</span>
+                  </th>
+                  {r.windows.map((w) => (
+                    <th scope="col">
+                      {clock(w)}
+                      <span class="etr-sub">to {clock(w + WINDOW_MINUTES)}</span>
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              {r.batches.map((b) => (
+                <tbody class="etr-batch" style={`--i: ${b.index - 1}`}>
+                  <tr>
+                    <th scope="row">
+                      {b.index}
+                      <span class="etr-sub">{wm(b.watermarkIn)}</span>
+                    </th>
+                    {r.windows.map((w) => {
+                      const closed = b.watermarkIn !== null && w + WINDOW_MINUTES <= b.watermarkIn;
+                      const evs = b.events.filter((e) => e.window === w);
+                      return (
+                        <td class:list={['etr-cell', { 'is-closed': closed }]}>
+                          {closed && <span class="etr-sr">closed. </span>}
+                          {evs.map((e) => (
+                            <span
+                              class:list={[
+                                'etr-chip',
+                                e.counted ? 'is-counted' : 'is-dropped',
+                                { 'is-older': e.olderThanWatermark },
+                              ]}
+                            >
+                              {e.label}
+                              <span class="etr-sr">
+                                {e.counted ? (e.olderThanWatermark ? ' counted, older than watermark' : ' counted') : ' dropped'}
+                              </span>
+                            </span>
+                          ))}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                  <tr class="etr-after">
+                    <td colspan={r.windows.length + 1}>
+                      {b.droppedKeys > 0 && (
+                        <>
+                          <code>numRowsDroppedByWatermark</code> = {b.droppedKeys}.{' '}
+                        </>
+                      )}
+                      {b.emittedInBatch.length > 0 && <>Sink gets {rows(b.emittedInBatch)}. </>}
+                      Max event time {clock(b.maxSeen)}, so the watermark{' '}
+                      {b.watermarkOut === b.watermarkIn ? <>stays at {wm(b.watermarkOut)}</> : <>moves to <strong>{wm(b.watermarkOut)}</strong></>}.
+                      {b.closedAfter.length > 0 &&
+                        ` Closes ${rows(b.closedAfter)}${b.emittedAfter.length > 0 ? ', and the sink gets it now.' : '.'}`}
+                    </td>
+                  </tr>
+                </tbody>
+              ))}
+            </table>
+          </div>
+
+          <div class="etr-result">
+            <p class="etr-result-label">Result</p>
+            <p class="etr-summary">{r.summary}</p>
+            <div class="etr-tablewrap">
+              <table class="etr-final">
+                <thead>
+                  <tr>
+                    <th scope="col">Window</th>
+                    <th scope="col">Batch recount</th>
+                    <th scope="col">Sink has</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {r.windows.map((w) => {
+                    const sink = r.sinkCounts.get(w);
+                    const open = r.openAtEnd.includes(w);
+                    const off = sink !== undefined && sink !== r.trueCounts.get(w);
+                    return (
+                      <tr>
+                        <td>{windowLabel(w)}</td>
+                        <td>{r.trueCounts.get(w)}</td>
+                        <td class:list={{ 'is-off': off || (sink === undefined && !open) }}>
+                          {sink === undefined ? (open ? 'nothing yet (open)' : 'nothing (all dropped)') : sink}
+                          {sink !== undefined && open && ' (still open)'}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      );
+    })
+  }
+
+  {caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<script>
+  for (const root of document.querySelectorAll<HTMLElement>('[data-etr]')) {
+    const prefix = root.dataset.prefix ?? 'etr';
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const read = (field: string) =>
+      root.querySelector<HTMLInputElement>(`input[name="${prefix}-${field}"]:checked`)?.value ?? '';
+
+    const update = () => {
+      const want = `${read('scenario')}-${read('delay')}-${read('mode')}`;
+      const views = root.querySelectorAll<HTMLElement>('[data-view]');
+      if (![...views].some((v) => v.dataset.view === want)) return;
+      for (const v of views) v.hidden = v.dataset.view !== want;
+    };
+
+    for (const input of root.querySelectorAll<HTMLInputElement>('input[type="radio"]')) {
+      input.disabled = false;
+      input.addEventListener('change', update);
+    }
+    root.classList.add('is-live');
+    update();
+
+    // The first time the widget scrolls into view, the batches arrive one by one.
+    if (!reduce.matches && 'IntersectionObserver' in window) {
+      root.classList.add('is-armed');
+      const io = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((e) => e.isIntersecting)) {
+            root.classList.add('is-in');
+            io.disconnect();
+          }
+        },
+        { threshold: 0, rootMargin: '0px 0px -15% 0px' },
+      );
+      io.observe(root);
+    }
+  }
+</script>
+
+<style>
+  .etr {
+    container-type: inline-size;
+    margin-block: var(--space-6);
+    padding: var(--space-5);
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-m);
+    background-color: var(--surface);
+    background-image:
+      linear-gradient(var(--grid) 1px, transparent 1px),
+      linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+    background-size: 24px 24px;
+  }
+
+  .etr code {
+    font-family: var(--font-mono);
+    font-size: 0.86em;
+  }
+
+  .etr-sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .etr-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--space-1) var(--space-3);
+  }
+
+  .etr-kicker,
+  .etr-result-label {
+    color: var(--signal);
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .etr-title {
+    color: var(--text);
+    font-size: var(--text-md);
+    font-weight: 650;
+    line-height: 1.25;
+  }
+
+  .etr-hint {
+    margin-top: var(--space-2);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+
+  .etr-controls {
+    display: grid;
+    gap: var(--space-3);
+    margin-top: var(--space-4);
+  }
+
+  .etr-field {
+    display: grid;
+    gap: var(--space-1);
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .etr-label {
+    float: left;
+    padding: 0;
+    color: var(--text);
+    font-size: var(--text-sm);
+    font-weight: 650;
+    line-height: 1.3;
+  }
+
+  .etr-seg {
+    display: inline-flex;
+    flex-wrap: wrap;
+    justify-self: start;
+    max-width: 100%;
+    border: 1px solid var(--rule-strong);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+
+  .etr-seg label {
+    position: relative;
+    display: flex;
+    flex: 1 1 auto;
+  }
+
+  .etr-seg label + label {
+    border-left: 1px solid var(--rule-strong);
+  }
+
+  .etr-seg input {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+
+  .etr-seg span {
+    flex: 1 1 auto;
+    min-width: 2.25rem;
+    padding: 0.35rem 0.8rem;
+    color: var(--text);
+    font-size: 0.8125rem;
+    font-weight: 550;
+    line-height: 1.3;
+    text-align: center;
+  }
+
+  .etr-seg input:checked + span {
+    background: var(--signal);
+    color: var(--on-signal);
+  }
+
+  .etr-seg input:focus-visible + span {
+    outline: 2px solid var(--signal);
+    outline-offset: -4px;
+    box-shadow: inset 0 0 0 4px var(--bg);
+  }
+
+  .etr-seg input:disabled {
+    cursor: default;
+  }
+
+  .etr:not(.is-live) .etr-seg input:not(:checked) + span {
+    color: var(--text-muted);
+  }
+
+  .etr-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2) var(--space-4);
+    margin: var(--space-4) 0 0;
+    padding: 0;
+    color: var(--text-muted);
+    font-size: 0.8125rem;
+    list-style: none;
+  }
+
+  .etr-legend li {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .etr-chip {
+    display: inline-block;
+    margin: 2px;
+    padding: 1px 5px;
+    border: 1.5px solid var(--signal);
+    border-radius: 5px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    font-weight: 600;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+
+  .etr-chip.is-older {
+    border-style: dashed;
+  }
+
+  .etr-chip.is-dropped {
+    border-color: var(--caution);
+    color: var(--caution);
+    text-decoration: line-through;
+    text-decoration-thickness: 2px;
+  }
+
+  .etr-view {
+    margin-top: var(--space-4);
+  }
+
+  .etr-tablewrap {
+    overflow-x: auto;
+  }
+
+  .etr-table {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+  }
+
+  .etr-table th {
+    padding: var(--space-1) var(--space-1);
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    font-weight: 650;
+    line-height: 1.25;
+    text-align: center;
+    vertical-align: middle;
+  }
+
+  .etr-table thead th {
+    border-bottom: 1.5px solid var(--rule-strong);
+  }
+
+  .etr-corner,
+  .etr-table tbody th {
+    width: 4.25rem;
+    text-align: left !important;
+  }
+
+  .etr-sub {
+    display: block;
+    color: var(--text-muted);
+    font-size: 0.6875rem;
+    font-weight: 500;
+  }
+
+  .etr-cell {
+    height: 2.25rem;
+    padding: 2px;
+    border-left: 1px dashed var(--rule);
+    text-align: center;
+    vertical-align: middle;
+  }
+
+  .etr-cell.is-closed {
+    background-image: repeating-linear-gradient(
+      135deg,
+      transparent 0 5px,
+      color-mix(in srgb, var(--caution) 22%, transparent) 5px 7px
+    );
+  }
+
+  .etr-batch {
+    transition:
+      opacity 0.35s ease,
+      transform 0.35s ease;
+    transition-delay: calc(var(--i, 0) * 260ms);
+  }
+
+  .etr.is-armed:not(.is-in) .etr-batch {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+
+  .etr-after td {
+    padding: var(--space-1) var(--space-1) var(--space-2);
+    border-bottom: 1px solid var(--rule);
+    color: var(--text-muted);
+    font-size: 0.8125rem;
+    line-height: 1.45;
+  }
+
+  .etr-after strong {
+    color: var(--text);
+  }
+
+  .etr-result {
+    margin-top: var(--space-4);
+    padding: var(--space-3) var(--space-4);
+    border: 1.5px solid var(--signal);
+    border-radius: 10px;
+    background: var(--bg);
+  }
+
+  .etr-summary {
+    margin-top: var(--space-1);
+    color: var(--text);
+    font-size: var(--text-sm);
+    font-weight: 600;
+    line-height: 1.5;
+  }
+
+  .etr-final {
+    width: 100%;
+    margin-top: var(--space-3);
+    border-collapse: collapse;
+    font-size: 0.8125rem;
+  }
+
+  .etr-final th,
+  .etr-final td {
+    padding: var(--space-1) var(--space-2);
+    border-bottom: 1px solid var(--rule);
+    text-align: left;
+  }
+
+  .etr-final td {
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+  }
+
+  .etr-final td.is-off {
+    color: var(--caution);
+    font-weight: 650;
+  }
+
+  figcaption {
+    margin-top: var(--space-4);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+
+  @container (max-width: 400px) {
+    .etr {
+      padding: var(--space-4) var(--space-3);
+    }
+
+    .etr-seg span {
+      padding: 0.35rem 0.55rem;
+    }
+
+    .etr-corner,
+    .etr-table tbody th {
+      width: 4.1rem;
+    }
+
+    .etr-chip {
+      margin: 1px;
+      padding: 0 3px;
+      font-size: 0.6875rem;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .etr-batch {
+      transition: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .etr-seg input:checked + span {
+      outline: 2px solid CanvasText;
+      outline-offset: -3px;
+    }
+
+    .etr-cell.is-closed {
+      background: GrayText;
+    }
+  }
+</style>
