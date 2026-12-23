@@ -1,0 +1,284 @@
+---
+title: 'Late events never crash a Spark stream. They just disappear'
+description: 'A watermark decides which late events a Spark stream counts and which it drops without a word. The real rule, replayed batch by batch on 13 orders in PySpark 4.3.'
+pubDate: 2026-12-23T16:00:00Z
+draft: true
+tags:
+  - spark
+  - streaming
+  - fundamentals
+  - interviews
+---
+
+import Flow from '../../components/viz/Flow.astro';
+import Matrix from '../../components/viz/Matrix.astro';
+import Callout from '../../components/viz/Callout.astro';
+import Compare from '../../components/viz/Compare.astro';
+import EventTimeReplay from '../../components/viz/EventTimeReplay.astro';
+
+I sent 13 orders through a small Spark streaming job that counts orders per 10 minutes.
+
+2 of them were thrown away. No exception, and Spark's code doesn't log the drop. The one metric that tracks dropped rows said **1**.
+
+And of the 11 that were counted, only 8 had reached the output table (in append mode) when I stopped. The other 3 were sitting in memory, waiting for an order that never came.
+
+None of this is a bug. It's the watermark doing exactly what it's designed to do. Once you see the rule it follows, all 3 surprises make sense, and "how do you handle late data?" becomes one of the easier streaming interview questions.
+
+## Every event has 2 timestamps
+
+Here's the setup. A food delivery app. Each order is stamped by the courier's phone the moment it's placed. That's the **event time**.
+
+The order then travels through a queue (Kafka, say) and Spark reads it in its next micro-batch. When Spark sees it is the **processing time**.
+
+Normally the gap is a second or two. Then a courier rides through a tunnel, the phone buffers a few orders, and they show up 15 minutes later.
+
+<Flow
+  title="One order, 2 clocks"
+  steps={[
+    { label: 'Phone stamps event_time = 12:05', note: 'When the order really happened', tone: 'signal' },
+    { label: 'Phone is offline for a few minutes', note: 'The order waits on the device, then in the queue', tone: 'caution' },
+    { label: 'Spark reads it in batch 4', note: 'Processing time: whenever it arrives. By now Spark has seen 12:22.', tone: 'muted' },
+  ]}
+/>
+
+If you count orders by processing time, a slow network moves orders into the wrong 10 minutes. So you count by event time:
+
+```python
+from pyspark.sql import functions as F
+
+orders = spark.readStream.schema("order_id STRING, event_time TIMESTAMP").json("orders/")
+
+per_10_min = (orders
+    .withWatermark("event_time", "10 minutes")
+    .groupBy(F.window("event_time", "10 minutes"))
+    .count())
+```
+
+`window("event_time", "10 minutes")` puts each order in a bucket: 12:00 to 12:10, 12:10 to 12:20, and so on. The interesting line is the one above it.
+
+## The 13 orders
+
+These are the 13 orders I fed in, in 5 micro-batches. Batch order is arrival order. The times inside are event times.
+
+<Matrix
+  title="What Spark read, batch by batch"
+  columns={['Batch', 'Event times in it', "What's odd"]}
+  rows={[
+    ['1', '12:01, 12:03, 12:07', 'Nothing'],
+    ['2', '12:12, 12:14, 12:08', '12:08 is a little late'],
+    ['3', '12:22, 12:09', '12:09 is late again'],
+    ['4', '12:05, 12:06, 12:11, 12:25', '12:05 and 12:06 are 17 and 16 minutes behind 12:22'],
+    ['5', '12:31', 'Nothing'],
+  ]}
+  caption="Synthetic data I wrote for this post. Every result below comes from running it through PySpark 4.3.0."
+/>
+
+A batch recount at the end of the day would say: 12:00 to 12:10 had **7** orders, 12:10 to 12:20 had **3**, 12:20 to 12:30 had **2**, 12:30 to 12:40 had **1**.
+
+Keep those numbers in mind. The stream won't agree with all of them.
+
+## A watermark is a moving "I'm done waiting" line
+
+Spark can't keep every window open forever. It would need to hold a running count for every 10 minutes since the job started, in memory, just in case a really old order shows up.
+
+So you give it a rule for when to stop waiting. That's the watermark:
+
+<Callout label="The formula">
+  **watermark = the latest event time Spark has seen, minus the delay you allowed.** It only moves forward, and it's
+  computed at the end of a batch, so it applies from the next batch on.
+</Callout>
+
+With a 10 minute delay, here's how it moved in my run:
+
+<Matrix
+  title="The watermark after each batch (delay 10 minutes, measured)"
+  columns={['After batch', 'Latest event time seen', 'Watermark for the next batch']}
+  rows={[
+    ['1', '12:07', '11:57'],
+    ['2', '12:14', '12:04'],
+    ['3', '12:22', '12:12'],
+    ['4', '12:25', '12:15'],
+    ['5', '12:31', '12:21'],
+  ]}
+  caption="Read from the watermark field of each batch's progress report. Batch 1 runs with no watermark yet (Spark reports 1970-01-01)."
+/>
+
+Notice the late orders don't pull it back. In batch 4, 12:05 and 12:06 arrive, but the watermark still moves up, to 12:15, because the max went from 12:22 to 12:25.
+
+If the word sounds familiar from batch pipelines: it's a different idea from the high-watermark in an [incremental load](../incremental-loads-high-watermark/). That one is a bookmark of what you've already extracted. This one is a guess about how late data can be.
+
+## The rule: it's the window that's late, not the order
+
+This is the part most explanations skip, and it's where my 3 surprises came from.
+
+Spark doesn't compare an order's own event time to the watermark. For a window aggregation, it checks the **end of the window the order falls in**. In the 4.3.0 source, the late-row test compares the window's end with the watermark: `end <= watermark` means late.
+
+So in batch 4 the watermark is 12:12:
+
+- **12:05 and 12:06** belong to 12:00 to 12:10. That window ended at 12:10, and 12:10 is before 12:12. Dropped.
+- **12:11** is also older than the watermark. But it belongs to 12:10 to 12:20, which hasn't ended yet. **Counted.**
+
+Batch 3 shows a second effect. 12:09 arrived in the same batch as 12:22, but it was judged against a watermark of 12:04, built from the batches before. The watermark always lags 1 batch behind, so an order can be "late" compared to its batch mates and still be safe.
+
+Both match what the [Spark docs promise](https://spark.apache.org/docs/latest/streaming/apis-on-dataframes-and-datasets.html#semantic-guarantees-of-aggregation-with-watermarking): data less late than the delay is never dropped. Data later than that "may or may not" be. The window rule is a big part of that "may or may not".
+
+Try it below. Switch the delay to 0, then 15, and switch to the bad clock stream (more on that one in a minute).
+
+<EventTimeReplay caption="Every combination here was run through real PySpark 4.3.0 in local mode (16 runs). The widget's rules reproduce each run's watermark, drop metric, sink output and state size." />
+
+## When does the number reach your table?
+
+The watermark decides 2 things: which orders get dropped, and when Spark gives up on a window. What you see in the output depends on the **output mode**.
+
+**Update mode** writes a window every time its count changes. You get a number early, and it can change later.
+
+**Append mode** writes each window once, when the watermark passes its end. The number is final, but you wait for it.
+
+<Matrix
+  title="What the sink received, per batch (delay 10 minutes, measured)"
+  columns={['Batch', 'Update mode writes', 'Append mode writes']}
+  rows={[
+    ['1', '12:00 window: 3', 'Nothing'],
+    ['2', '12:00: 4, 12:10: 2', 'Nothing'],
+    ['3', '12:00: 5, 12:20: 1', '12:00 window: 5 (final)'],
+    ['4', '12:10: 3, 12:20: 2', 'Nothing'],
+    ['5', '12:30: 1', '12:10 window: 3 (final)'],
+  ]}
+  caption="In append mode, Spark wrote each final row in an extra micro-batch with no input that ran right after the watermark moved. I've put each row under the batch that moved the watermark."
+/>
+
+Look at the 12:00 window. The batch recount says 7. Both modes say 5. The 2 orders from the tunnel are gone either way.
+
+## The drop metric counts groups, not orders
+
+Spark does tell you it dropped something. Each batch's progress report has `stateOperators[0].numRowsDroppedByWatermark`.
+
+In batch 4 it said **1**. 2 orders were dropped.
+
+The reason is where the check happens. Spark pre-aggregates the batch before it reaches the state store, so 12:05 and 12:06 arrive there as a single row: "12:00 window, +2". That row gets dropped, and the metric counts it once.
+
+It counts dropped groups per batch. Here a group is a window. With `groupBy(window, city)` it would count (window, city) pairs. So the metric tells you late data exists. It doesn't tell you how much. If you need the number of lost events, you have to count them yourself (more on that in the tips).
+
+## One bad clock can drop everyone's orders
+
+The watermark follows the **maximum** event time. It doesn't care how many orders agree with it.
+
+In the second stream, one phone has its clock wrong and stamps an order **13:30** instead of 12:10. Here's what happened with a 10 minute delay:
+
+<Matrix
+  title="One wrong timestamp (delay 10 minutes, measured)"
+  columns={['Batch', 'Event times', 'Watermark in effect', 'Result']}
+  rows={[
+    ['1', '12:01, 12:03, 12:07', 'Not set', 'All counted'],
+    ['2', '13:30, 12:08', '11:57', 'All counted'],
+    ['3', '12:09, 12:12, 12:14', '13:20', 'All 3 dropped'],
+    ['4', '12:31', '13:20', 'Dropped'],
+  ]}
+  caption="numRowsDroppedByWatermark was 2 in batch 3 (2 windows) and 1 in batch 4."
+/>
+
+4 of 9 orders gone, and the delay doesn't save you. At 15 minutes the result is identical, because the bad timestamp is 80 minutes off.
+
+The fix I tested: filter impossible timestamps **before** `withWatermark`. Spark only tracks the max of rows that reach the watermark step, so a filter in front of it keeps the outlier out of the calculation. With that filter, all 8 real orders were counted and nothing was dropped.
+
+```python
+orders = (orders
+    .filter(F.col("event_time") <= F.current_timestamp() + F.expr("INTERVAL 5 MINUTES"))
+    .withWatermark("event_time", "10 minutes"))
+```
+
+(My experiment used a fixed cutoff instead of `current_timestamp()`, because my data was stamped for a date I chose. Same idea. Where the rejected rows go is up to you, and a quarantine table beats silence.)
+
+## A quiet stream never closes its last window
+
+In append mode, a window is written when the watermark passes its end. The watermark only moves when **new data** arrives.
+
+When I stopped, the watermark was 12:21. So 12:20 to 12:30 (2 orders) and 12:30 to 12:40 (1 order) were still in memory. Those were my 3 missing orders.
+
+In production that looks like this: traffic drops at night, and the last window before the quiet stays unwritten until the morning's first order pushes the watermark past it. Your 23:50 numbers show up at 7 AM (an illustration, not something I measured).
+
+If that hurts, use update mode with a sink that can upsert, or accept that append mode trades freshness for final answers.
+
+## Why not just skip the watermark?
+
+I ran that too, in update mode. The counts were right: the 12:00 window ended at **7**, matching the batch recount, because nothing was ever dropped.
+
+But nothing was ever cleaned up either. The state grew from 1 window to 4 and never shrank. In a job that runs for months, that's state that only grows, and it ends with memory or disk trouble.
+
+<Compare
+  title="Windows held in state after 5 batches (measured)"
+  rows={[
+    { label: 'No watermark', value: 4, display: '4, and it only grows', tone: 'before' },
+    { label: 'withWatermark, 10 minutes', value: 2, display: '2', tone: 'after' },
+  ]}
+  caption="numRowsTotal of the state operator. Tiny here, but the no-watermark line never goes down."
+/>
+
+And append mode won't even start without a watermark. Spark refuses with `STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION`: append isn't supported "for streaming aggregations without watermark".
+
+So the watermark is a trade, and the delay is the dial: longer means more late orders counted, more memory, and slower final results.
+
+## In the interview
+
+**How it's usually asked**
+
+- "How do you handle late-arriving data in a streaming pipeline?"
+- "What's a watermark in Spark Structured Streaming?"
+- "Event time vs processing time?"
+- "Your streaming counts don't match the batch numbers. Why?"
+
+**What a strong answer covers**
+
+1. Event time vs processing time, and why you aggregate on event time.
+2. The watermark formula: max event time seen minus the delay, moving only forward, applied from the next micro-batch.
+3. What happens to late data: kept while its window is still open, dropped silently once the watermark passes the window's end. Data within the delay is always kept.
+4. Output modes: update gives early, changing numbers. Append gives final numbers after the watermark passes. Complete keeps everything and can't clean up state.
+5. The trade-off: a longer delay means better completeness, more state and later results. Pick it from how late your data really is, not a guess.
+6. What you do about data that's too late (see the tips).
+
+**Likely follow-ups**
+
+- "What about joins?" Stream-stream joins use watermarks too, to know when buffered rows on each side can be thrown away. With 2 watermarked inputs (a join or a union), Spark uses the **minimum** of their watermarks by default, so the slower stream sets the pace. `spark.sql.streaming.multipleWatermarkPolicy=max` flips that and [drops more data from the slow one](https://spark.apache.org/docs/latest/streaming/apis-on-dataframes-and-datasets.html#policy-for-handling-multiple-watermarks).
+- "How do you dedupe a stream without unbounded state?" Watermark plus `dropDuplicatesWithinWatermark` (Spark 3.5+), or `dropDuplicates` on a key that includes the event time column.
+- "How does Flink do it?" Flink windows also drop late elements by default (allowed lateness is 0), but you can set `allowedLateness` and send the rest to a [side output](https://ci.apache.org/projects/flink/flink-docs-master/docs/dev/datastream/operators/windows/#getting-late-data-as-a-side-output) with `sideOutputLateData`. Spark's built-in aggregations have no late-data side output, which is why the raw-table pattern below matters.
+
+## Tips and tricks
+
+<Matrix
+  title="Watermarks on one screen"
+  columns={['Situation', 'What Spark does', 'Do this']}
+  rows={[
+    ['Order inside an open window', 'Counted, even if older than the watermark', 'Nothing, this is fine'],
+    ['Order whose window already closed', 'Dropped, no error', 'Keep raw events in a table and reconcile in batch'],
+    ['numRowsDroppedByWatermark > 0', 'Counts dropped groups, not events', 'Treat it as an alert, not a count'],
+    ['One far-future timestamp', 'Watermark jumps, others get dropped', 'Filter impossible times before withWatermark'],
+    ['Append mode, quiet stream', 'Last window waits for new data', 'Update mode with an upsert sink, if freshness matters'],
+    ['No watermark', 'State grows forever; append refuses to start', 'Always set one on long-running aggregations'],
+    ['Choosing the delay', 'Bigger = more complete, more memory, later', 'Measure lateness (processing minus event time) first'],
+    ['withWatermark after groupBy', 'Not used for that aggregation', 'Call it before the aggregation, on the same column'],
+  ]}
+/>
+
+My opinion on the last-resort pattern, since Spark won't hand you the late rows: land every raw event in a table first (a bronze layer), let the stream serve the fast dashboard, and run a batch job that recounts closed windows from the raw table. The stream is the quick answer. The batch recount is the true one. Make the rerun [boring and safe](../make-reruns-boring/).
+
+## What running it taught me
+
+I went in thinking a 10 minute watermark meant "anything older than the watermark is dropped". That's not the rule. 12:11 was older than the watermark and was counted, because its window was still open. The window boundary decides, not the order's age.
+
+The other surprise was how quiet it all is. 2 lost orders produced a single `1` in a progress report. If nobody watches that number, nobody knows.
+
+## How to reproduce
+
+- A file stream source reading JSON from a folder, with a fixed schema (`order_id STRING, event_time TIMESTAMP`).
+- `spark.sql.shuffle.partitions=1` so the drop metric is easy to read, and `spark.sql.session.timeZone=UTC`.
+- For each batch: write one JSON file, call `query.processAllAvailable()`, wait 2.5 to 3 seconds, call it again so the follow-up batch with no data can run.
+- Output through `foreachBatch`, collecting each micro-batch's rows by batch id. Watermarks, `numRowsDroppedByWatermark` and `numRowsTotal` come from `query.recentProgress`.
+- 2 streams (normal and bad clock) x 4 delays (0, 5, 10 and 15 minutes) x 2 output modes, plus a run without a watermark, one with the timestamp filter, and one append run without a watermark to get the error.
+
+## References
+
+- Apache Spark docs, [Structured Streaming: Handling Late Data and Watermarking](https://spark.apache.org/docs/latest/streaming/apis-on-dataframes-and-datasets.html#handling-late-data-and-watermarking), including the conditions for cleaning state and the semantic guarantees, and further down the same page, the multiple watermark policy.
+- Apache Spark 4.3.0 source: [`WatermarkTracker`](https://github.com/apache/spark/blob/v4.3.0/sql/core/src/main/scala/org/apache/spark/sql/execution/streaming/runtime/WatermarkTracker.scala) (max event time minus delay, never moving back) and [`statefulOperators.scala`](https://github.com/apache/spark/blob/v4.3.0/sql/core/src/main/scala/org/apache/spark/sql/execution/streaming/operators/stateful/statefulOperators.scala) (the `window.end <= watermark` test, `numRowsDroppedByWatermark`, and the extra batch that runs when the watermark moves).
+- PySpark docs, [`DataFrame.withWatermark`](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.withWatermark.html) and [`DataFrame.dropDuplicatesWithinWatermark`](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.dropDuplicatesWithinWatermark.html).
+- Apache Flink docs, [Windows: Allowed Lateness and late data as a side output](https://ci.apache.org/projects/flink/flink-docs-master/docs/dev/datastream/operators/windows/#allowed-lateness).
+- Experiment: PySpark 4.3.0 in local mode (`local[2]`, OpenJDK 21.0.13) on Python 3.13.18, run in this session on 13 synthetic orders.
